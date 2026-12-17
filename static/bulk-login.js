@@ -59,19 +59,39 @@ async function readApiResult(response) {
 }
 
 function sessionOptionLabel(session) {
-  return `${session.name} · ${session.mode}${session.proxy_name ? ` · ${session.proxy_name}` : ''}`;
+  const modeLabel = session.mode === 'auto_rotation'
+    ? 'auto rotation'
+    : session.mode === 'rotation' ? 'controlled rotation' : session.mode;
+  return `${session.name} · ${modeLabel}${session.proxy_name ? ` · ${session.proxy_name}` : ''}`;
+}
+
+async function requestSessionRotation(sessionId) {
+  const response = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/rotate`, {
+    method: 'POST',
+  });
+  return readApiResult(response);
+}
+
+function applyRotatedSession(updated, feedbackText) {
+  sessionsById.set(updated.id, updated);
+  const option = [...bulkSessionSelect.options].find((item) => item.value === updated.id);
+  if (option) option.textContent = sessionOptionLabel(updated);
+  bulkSessionFeedback.textContent = feedbackText
+    || `Rotated ${updated.name} to ${updated.proxy_name || 'the next healthy proxy'}.`;
 }
 
 function updateBulkSessionControls() {
   const session = sessionsById.get(bulkSessionSelect.value);
-  const canRotate = session?.mode === 'rotation';
+  const canRotate = ['rotation', 'auto_rotation'].includes(session?.mode);
   rotateBulkSessionButton.hidden = !canRotate;
-  rotateBulkSessionButton.disabled = !canRotate || isRotatingSession;
+  rotateBulkSessionButton.disabled = !canRotate || isRotatingSession || isRunning;
 
   if (!session) {
-    bulkSessionNote.textContent = 'Direct connection. Rotation is manual; HTTP 429 never rotates or retries.';
+    bulkSessionNote.textContent = 'Direct connection. HTTP 429 never rotates or retries.';
+  } else if (session.mode === 'auto_rotation') {
+    bulkSessionNote.textContent = `Auto-rotation session currently uses ${session.proxy_name || 'its pinned proxy'}. Bulk logins run in rounds of up to ${MAX_CONCURRENCY} on the current proxy, then auto-rotate once. HTTP 429 stops later rounds without rotation or retry; requests already started in that round may finish.`;
   } else if (session.mode === 'rotation') {
-    bulkSessionNote.textContent = `Rotation session currently uses ${session.proxy_name || 'its pinned proxy'}. Rotate changes subsequent login requests; requests already executing keep their selected route. HTTP 429 never rotates or retries.`;
+    bulkSessionNote.textContent = `Controlled-rotation session currently uses ${session.proxy_name || 'its pinned proxy'}. Bulk logins do not auto-rotate; use Rotate when no run is active. HTTP 429 never rotates or retries.`;
   } else {
     const route = session.mode === 'direct' ? 'a direct connection' : (session.proxy_name || 'its pinned proxy');
     bulkSessionNote.textContent = `${session.mode} session uses ${route}. HTTP 429 never rotates or retries.`;
@@ -102,19 +122,13 @@ async function loadBulkSessions(preferredSessionId = bulkSessionSelect.value) {
 
 async function rotateBulkSession() {
   const session = sessionsById.get(bulkSessionSelect.value);
-  if (!session || session.mode !== 'rotation' || isRotatingSession) return;
+  if (!session || !['rotation', 'auto_rotation'].includes(session.mode) || isRotatingSession || isRunning) return;
 
   isRotatingSession = true;
   updateBulkSessionControls();
   try {
-    const response = await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}/rotate`, {
-      method: 'POST',
-    });
-    const updated = await readApiResult(response);
-    sessionsById.set(updated.id, updated);
-    const option = [...bulkSessionSelect.options].find((item) => item.value === updated.id);
-    if (option) option.textContent = sessionOptionLabel(updated);
-    bulkSessionFeedback.textContent = `Rotated ${updated.name} to ${updated.proxy_name || 'the next healthy proxy'}.`;
+    const updated = await requestSessionRotation(session.id);
+    applyRotatedSession(updated);
   } catch (error) {
     bulkSessionFeedback.textContent = error instanceof Error ? error.message : 'Unable to rotate session.';
   } finally {
@@ -241,6 +255,7 @@ function setRunning(running) {
   providerSelect.disabled = running || configuredProviders.length === 0;
   bulkSessionSelect.disabled = running;
   refreshBulkSessionsButton.disabled = running;
+  updateBulkSessionControls();
 }
 
 function renderStatus(account) {
@@ -333,6 +348,9 @@ function renderAccounts() {
 async function checkAccount(account, runId, sessionId) {
   const controller = new AbortController();
   activeControllers.add(controller);
+  let accepted = false;
+  let apiStatus = null;
+  let upstreamStatus = null;
   try {
     const response = await apiFetch('/api/bulk-login', {
       method: 'POST',
@@ -342,10 +360,14 @@ async function checkAccount(account, runId, sessionId) {
         username: account.username,
         password: account.password,
         session_id: sessionId,
+        defer_auto_rotation: sessionsById.get(sessionId)?.mode === 'auto_rotation',
       }),
       signal: controller.signal,
     });
+    apiStatus = response.status;
     const result = await readApiResult(response);
+    accepted = true;
+    upstreamStatus = result.http_status ?? null;
     account.status = result.status;
     account.httpCell.textContent = result.http_status == null ? '—' : String(result.http_status);
     account.balanceCell.textContent = result.balance ?? '—';
@@ -355,29 +377,72 @@ async function checkAccount(account, runId, sessionId) {
   } finally {
     activeControllers.delete(controller);
   }
-  if (runId !== checkRun) return;
-  renderStatus(account);
-  refreshVisibleRows();
+  if (runId === checkRun) {
+    renderStatus(account);
+    refreshVisibleRows();
+  }
+  return { accepted, apiStatus, upstreamStatus };
 }
 
 async function runChecks() {
   const runId = checkRun;
   const sessionId = bulkSessionSelect.value || null;
+  const autoRotate = sessionsById.get(sessionId)?.mode === 'auto_rotation';
   let nextIndex = 0;
   setRunning(true);
-  const workerCount = Math.min(MAX_CONCURRENCY, accounts.length);
-  const workers = Array.from({ length: workerCount }, async () => {
-    while (runId === checkRun) {
-      const account = accounts[nextIndex];
-      nextIndex += 1;
-      if (!account) return;
-      account.status = 'checking';
-      renderStatus(account);
-      refreshVisibleRows();
-      await checkAccount(account, runId, sessionId);
+
+  const startAccount = (account) => {
+    account.status = 'checking';
+    renderStatus(account);
+    refreshVisibleRows();
+    return checkAccount(account, runId, sessionId);
+  };
+
+  if (autoRotate) {
+    while (runId === checkRun && nextIndex < accounts.length) {
+      const round = accounts.slice(nextIndex, nextIndex + MAX_CONCURRENCY);
+      nextIndex += round.length;
+      const outcomes = await Promise.all(round.map(startAccount));
+      if (runId !== checkRun) return;
+
+      if (outcomes.some((login) => login.apiStatus === 429 || (login.accepted && login.upstreamStatus === 429))) {
+        inputFeedback.textContent = 'HTTP 429 received in this round. Later rounds stopped; the session was not rotated or retried.';
+        stopChecks();
+        return;
+      }
+      if (outcomes.some((login) => !login.accepted)) {
+        inputFeedback.textContent = 'A login request failed before completing this round. Later rounds stopped without rotation or retry.';
+        stopChecks();
+        return;
+      }
+
+      isRotatingSession = true;
+      updateBulkSessionControls();
+      try {
+        const updated = await requestSessionRotation(sessionId);
+        applyRotatedSession(updated, `Auto-rotated ${updated.name} after ${round.length} logins to ${updated.proxy_name || 'the next healthy proxy'}.`);
+      } catch (error) {
+        inputFeedback.textContent = `Automatic rotation failed; later rounds stopped. ${error instanceof Error ? error.message : ''}`.trim();
+        stopChecks();
+        return;
+      } finally {
+        isRotatingSession = false;
+        updateBulkSessionControls();
+      }
     }
-  });
-  await Promise.all(workers);
+  } else {
+    const workerCount = Math.min(MAX_CONCURRENCY, accounts.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (runId === checkRun) {
+        const account = accounts[nextIndex];
+        nextIndex += 1;
+        if (!account) return;
+        await startAccount(account);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   if (runId !== checkRun) return;
   setRunning(false);
   const successful = accounts.filter((account) => account.status === 'success').length;

@@ -67,7 +67,7 @@ class SessionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(default="Test session", min_length=1, max_length=100)
-    mode: str = Field(pattern=r"^(direct|fixed|sticky|rotation)$")
+    mode: str = Field(pattern=r"^(direct|fixed|sticky|rotation|auto_rotation)$")
     proxy_id: str | None = Field(default=None, min_length=1, max_length=64)
     proxy_ids: list[str] = Field(default_factory=list, max_length=20)
 
@@ -79,6 +79,7 @@ class BulkLoginPayload(BaseModel):
     username: str = Field(min_length=1, max_length=256)
     password: str = Field(min_length=1, max_length=256)
     session_id: str | None = Field(default=None, min_length=1, max_length=64)
+    defer_auto_rotation: bool = False
 
 
 def _validated_proxy_config(data):
@@ -396,6 +397,41 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         store.save_provider(provider, hostname, _now(), **extras)
         return RedirectResponse("/?saved=1", status_code=303)
 
+    def advance_session_rotation(session_id):
+        session = store.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        if session["ended_at"] is not None:
+            raise HTTPException(status_code=409, detail="Session is closed.")
+        if session["mode"] not in {"rotation", "auto_rotation"}:
+            raise HTTPException(status_code=409, detail="Only rotation sessions can rotate.")
+        pool = session["proxy_pool"]
+        current_index = next(
+            (index for index, proxy in enumerate(pool) if proxy["id"] == session["proxy_id"]),
+            None,
+        )
+        if current_index is None:
+            raise HTTPException(status_code=409, detail="Session's current proxy is unavailable.")
+        proxies_by_id = {item["id"]: item for item in store.list_proxies()}
+        selected = None
+        for offset in range(1, len(pool)):
+            candidate = pool[(current_index + offset) % len(pool)]
+            proxy = proxies_by_id.get(candidate["id"])
+            if proxy and proxy["enabled"] and proxy["health_status"] == "healthy":
+                selected = proxy
+                break
+        if selected is None:
+            raise HTTPException(status_code=409, detail="No other healthy enabled proxy is available in this rotation plan.")
+        updated = store.rotate_session(
+            session_id,
+            session["proxy_id"],
+            selected["id"],
+            selected["name"],
+        )
+        if not updated:
+            raise HTTPException(status_code=409, detail="Session changed or closed; refresh before rotating again.")
+        return store.get_session(session_id)
+
     @app.post("/api/bulk-login")
     async def bulk_login(request: Request):
         try:
@@ -446,6 +482,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         proxy_url = ""
         proxy_id = None
         proxy_mode = "direct"
+        session = None
         if payload.session_id:
             session = store.get_session(payload.session_id)
             if session is None:
@@ -472,6 +509,10 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                     proxy_url = build_proxy_url(proxy, credentials)
                 except CredentialStoreUnavailable as error:
                     raise HTTPException(status_code=503, detail=str(error)) from error
+        if payload.defer_auto_rotation and (
+            session is None or session["mode"] != "auto_rotation"
+        ):
+            raise HTTPException(status_code=400, detail="Only auto-rotation sessions can defer rotation.")
 
         limiter = request.app.state.request_limiter
         if not await limiter.acquire():
@@ -480,6 +521,19 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
             result = await request.app.state.request_executor(request_payload, target, proxy_url=proxy_url)
         finally:
             await limiter.release()
+
+        session_rotation = None
+        if (
+            session is not None
+            and session["mode"] == "auto_rotation"
+            and not payload.defer_auto_rotation
+            and result.get("status_code") != 429
+        ):
+            try:
+                updated_session = advance_session_rotation(session["id"])
+                session_rotation = {"rotated_to": updated_session["proxy_name"]}
+            except HTTPException as error:
+                session_rotation = {"error": error.detail}
 
         response_headers = result.get("headers") or {}
         status_code = result.get("status_code")
@@ -552,11 +606,14 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 except (ValueError, OverflowError):
                     pass
 
-        return {
+        response = {
             "status": "success" if is_success else ("error" if status_code is None or result.get("error") else "failure"),
             "http_status": status_code,
             "balance": balance,
         }
+        if session_rotation is not None:
+            response["session_rotation"] = session_rotation
+        return response
 
     @app.get("/playground")
     async def playground():
@@ -891,39 +948,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
     @app.post("/api/sessions/{session_id}/rotate")
     async def session_rotate(session_id: str):
-        session = store.get_session(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="Session not found.")
-        if session["ended_at"] is not None:
-            raise HTTPException(status_code=409, detail="Session is closed.")
-        if session["mode"] != "rotation":
-            raise HTTPException(status_code=409, detail="Only controlled-rotation sessions can rotate.")
-        pool = session["proxy_pool"]
-        current_index = next(
-            (index for index, proxy in enumerate(pool) if proxy["id"] == session["proxy_id"]),
-            None,
-        )
-        if current_index is None:
-            raise HTTPException(status_code=409, detail="Session's current proxy is unavailable.")
-        proxies_by_id = {item["id"]: item for item in store.list_proxies()}
-        selected = None
-        for offset in range(1, len(pool)):
-            candidate = pool[(current_index + offset) % len(pool)]
-            proxy = proxies_by_id.get(candidate["id"])
-            if proxy and proxy["enabled"] and proxy["health_status"] == "healthy":
-                selected = proxy
-                break
-        if selected is None:
-            raise HTTPException(status_code=409, detail="No other healthy enabled proxy is available in this rotation plan.")
-        updated = store.rotate_session(
-            session_id,
-            session["proxy_id"],
-            selected["id"],
-            selected["name"],
-        )
-        if not updated:
-            raise HTTPException(status_code=409, detail="Session changed or closed; refresh before rotating again.")
-        return store.get_session(session_id)
+        return advance_session_rotation(session_id)
 
     @app.post("/api/request")
     async def run_request(payload: RequestPayload, request: Request):
@@ -1032,10 +1057,20 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
             "retry_count": retry_count,
         }
         request.app.state.history_store.record(entry, rate_limit_events)
-        return {
+        response = {
             **entry,
             **{key: result[key] for key in ("headers", "body", "body_encoding")},
         }
+        if session is not None and session["mode"] == "auto_rotation":
+            if any(event["status_code"] == 429 for event in rate_limit_events):
+                response["session_rotation_skipped"] = "http_429"
+            else:
+                try:
+                    updated_session = advance_session_rotation(session["id"])
+                    response["session_rotated_to"] = updated_session["proxy_name"]
+                except HTTPException as error:
+                    response["session_rotation_error"] = error.detail
+        return response
 
     @app.get("/api/rate-limits")
     async def rate_limit_summary(

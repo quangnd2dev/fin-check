@@ -134,13 +134,14 @@ class SQLiteStore:
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
             ).fetchone()
             session_table_sql = existing_sessions["sql"] if existing_sessions else None
+            session_proxy_rows = []
             if existing_sessions is None:
                 connection.execute(
                     """
                     CREATE TABLE sessions (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
-                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation')),
+                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation', 'auto_rotation')),
                         proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
                         proxy_name TEXT,
                         started_at TEXT NOT NULL,
@@ -149,14 +150,28 @@ class SQLiteStore:
                     )
                     """
                 )
-            elif "'rotation'" not in session_table_sql:
+            elif "'auto_rotation'" not in session_table_sql:
+                session_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
+                }
+                has_session_proxies = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_proxies'"
+                ).fetchone()
+                if has_session_proxies:
+                    session_proxy_rows = [
+                        dict(row) for row in connection.execute(
+                            "SELECT session_id, proxy_id, proxy_name, position FROM session_proxies"
+                        )
+                    ]
+                    connection.execute("DROP TABLE session_proxies")
                 connection.execute("DROP INDEX IF EXISTS sessions_started_at")
+                connection.execute("DROP TABLE IF EXISTS sessions_v2")
                 connection.execute(
                     """
                     CREATE TABLE sessions_v2 (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
-                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation')),
+                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation', 'auto_rotation')),
                         proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
                         proxy_name TEXT,
                         started_at TEXT NOT NULL,
@@ -165,11 +180,12 @@ class SQLiteStore:
                     )
                     """
                 )
+                rotation_count = "rotation_count" if "rotation_count" in session_columns else "0"
                 connection.execute(
-                    """
+                    f"""
                     INSERT INTO sessions_v2
-                        (id, name, mode, proxy_id, proxy_name, started_at, ended_at)
-                    SELECT id, name, mode, proxy_id, proxy_name, started_at, ended_at
+                        (id, name, mode, proxy_id, proxy_name, started_at, ended_at, rotation_count)
+                    SELECT id, name, mode, proxy_id, proxy_name, started_at, ended_at, {rotation_count}
                     FROM sessions
                     """
                 )
@@ -203,6 +219,17 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS session_proxies_proxy "
                 "ON session_proxies(proxy_id, session_id)"
             )
+            if session_proxy_rows:
+                connection.executemany(
+                    """
+                    INSERT INTO session_proxies (session_id, proxy_id, proxy_name, position)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (row["session_id"], row["proxy_id"], row["proxy_name"], row["position"])
+                        for row in session_proxy_rows
+                    ],
+                )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS proxy_health (
@@ -618,7 +645,7 @@ class SQLiteStore:
                 """
                 UPDATE sessions
                 SET proxy_id = ?, proxy_name = ?, rotation_count = rotation_count + 1
-                WHERE id = ? AND mode = 'rotation' AND ended_at IS NULL AND proxy_id = ?
+                WHERE id = ? AND mode IN ('rotation', 'auto_rotation') AND ended_at IS NULL AND proxy_id = ?
                 """,
                 (proxy_id, proxy_name, session_id, expected_proxy_id),
             )

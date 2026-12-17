@@ -105,8 +105,11 @@ function showResponse(result) {
   const session = result.session_id ? ` · session ${result.session_id.slice(0, 10)}` : '';
   const retryAfter = result.retry_after_seconds == null ? '' : ` · Retry-After ${result.retry_after_seconds}s`;
   const retryCount = result.retry_count ? ` · ${result.retry_count} retr${result.retry_count === 1 ? 'y' : 'ies'}` : '';
-  const rotationNotice = result.status_code === 429 ? ' · no automatic proxy rotation' : '';
-  responseMeta.textContent = `${status} · ${result.latency_ms ?? 0} ms · ${result.proxy_mode || 'direct'}${session}${retryAfter}${retryCount}${rotationNotice}${result.error ? ` · ${result.error}` : ''}`;
+  const sawRateLimit = result.status_code === 429 || result.session_rotation_skipped === 'http_429';
+  const rotationNotice = sawRateLimit ? ' · HTTP 429 seen; no automatic proxy rotation' : '';
+  const rotatedTo = result.session_rotated_to ? ` · auto-rotated to ${result.session_rotated_to}` : '';
+  const rotationError = result.session_rotation_error ? ` · auto-rotation failed: ${result.session_rotation_error}` : '';
+  responseMeta.textContent = `${status} · ${result.latency_ms ?? 0} ms · ${result.proxy_mode || 'direct'}${session}${retryAfter}${retryCount}${rotationNotice}${rotatedTo}${rotationError}${result.error ? ` · ${result.error}` : ''}`;
   responseHeaders.textContent = JSON.stringify(result.headers || {}, null, 2);
   const body = result.body || '';
   responseBody.textContent = result.body_encoding === 'base64' ? `Base64 encoded response:\n${body}` : body || '(empty response body)';
@@ -140,7 +143,9 @@ async function submitRequest(event) {
     const result = await readApiResult(response, `Agent request failed (${response.status}).`);
     showResponse(result);
     requestFeedback.textContent = `Saved request ${result.request_id.slice(0, 12)} to local history${result.retry_count ? ` after ${result.retry_count === 1 ? '1 retry' : `${result.retry_count} retries`}` : ''}.`;
-    await Promise.all([loadHistory(), loadRateLimits()]);
+    const refreshes = [loadHistory(), loadRateLimits()];
+    if (result.session_rotated_to) refreshes.push(loadSessions(sessionId));
+    await Promise.all(refreshes);
   } catch (error) {
     requestFeedback.textContent = error instanceof Error ? error.message : 'Request failed.';
   } finally {
@@ -309,7 +314,7 @@ async function loadProxies() {
     proxySelect.replaceChildren(...proxyOptions);
     proxySelect.value = proxyOptions.some((option) => option.value === selectedProxy) ? selectedProxy : 'direct';
     sessionProxySelect.replaceChildren(...sessionOptions);
-    if (sessionModeInput.value !== 'rotation') {
+    if (!['rotation', 'auto_rotation'].includes(sessionModeInput.value)) {
       sessionProxySelect.value = Array.from(selectedSessionProxies)[0] || '';
     }
     updateSessionModeControls();
@@ -323,21 +328,22 @@ function updateSessionModeControls() {
   const mode = sessionModeInput.value;
   const direct = mode === 'direct';
   const rotation = mode === 'rotation';
+  const proxyPool = rotation || mode === 'auto_rotation';
   const selectedIds = Array.from(sessionProxySelect.selectedOptions, (option) => option.value).filter(Boolean);
   const autoOption = sessionProxySelect.querySelector('option[value=""]');
   sessionProxyField.hidden = direct;
   sessionProxySelect.disabled = direct;
-  sessionProxySelect.multiple = rotation;
-  sessionProxySelect.size = rotation ? 5 : 1;
+  sessionProxySelect.multiple = proxyPool;
+  sessionProxySelect.size = proxyPool ? 5 : 1;
   sessionProxySelect.required = mode === 'fixed';
-  sessionProxyLabel.textContent = rotation ? 'Proxy pool (select 2+)' : 'Proxy';
+  sessionProxyLabel.textContent = proxyPool ? 'Proxy pool (select 2+)' : 'Proxy';
   if (autoOption) {
-    autoOption.hidden = mode === 'fixed' || rotation;
-    autoOption.disabled = mode === 'fixed' || rotation;
+    autoOption.hidden = mode === 'fixed' || proxyPool;
+    autoOption.disabled = mode === 'fixed' || proxyPool;
     autoOption.textContent = mode === 'fixed' ? 'Select a proxy' : 'Auto-select healthy proxy';
-    if (rotation) autoOption.selected = false;
+    if (proxyPool) autoOption.selected = false;
   }
-  if (rotation) {
+  if (proxyPool) {
     for (const option of sessionProxySelect.options) {
       if (selectedIds.includes(option.value)) option.selected = true;
     }
@@ -351,7 +357,8 @@ function updateSessionModeControls() {
     direct: 'Direct connects without an upstream proxy.',
     fixed: 'Fixed sessions pin one selected enabled proxy.',
     sticky: 'Sticky pins your selection, or chooses the lowest-latency healthy enabled proxy once.',
-    rotation: 'Select at least two enabled, healthy proxies in the order to rotate through them. Each Rotate action advances once; 429 never rotates the plan.',
+    rotation: 'Select at least two enabled, healthy proxies in order. Rotate advances the pool only when requested; 429 never rotates.',
+    auto_rotation: 'Select at least two enabled, healthy proxies in order. Auto rotation advances after non-429 requests; bulk login rotates once after each round of up to three accounts.',
   }[mode];
 }
 
@@ -380,7 +387,7 @@ async function submitSession(event) {
     if (!orderedProxyIds.includes(id)) orderedProxyIds.push(id);
   }
   const payload = { name: sessionNameInput.value.trim(), mode };
-  if (mode === 'rotation') {
+  if (mode === 'rotation' || mode === 'auto_rotation') {
     payload.proxy_ids = orderedProxyIds;
   } else if (mode !== 'direct') {
     payload.proxy_id = selectedProxyIds[0] || null;
@@ -399,14 +406,22 @@ async function submitSession(event) {
   }
 }
 
+function sessionModeLabel(mode) {
+  return {
+    rotation: 'controlled rotation',
+    auto_rotation: 'auto rotation',
+  }[mode] || mode;
+}
+
 function renderSessions(items) {
   const fragment = document.createDocumentFragment();
   for (const session of items) {
     const row = document.createElement('tr');
     appendCell(row, session.name);
-    appendCell(row, session.mode === 'rotation'
-      ? `rotation · ${session.rotation_count} rotations`
-      : session.mode);
+    const rotatingMode = ['rotation', 'auto_rotation'].includes(session.mode);
+    appendCell(row, rotatingMode
+      ? `${sessionModeLabel(session.mode)} · ${session.rotation_count} rotations`
+      : sessionModeLabel(session.mode));
     appendCell(row, session.proxy_name || 'Direct');
     const statusCell = appendCell(row, '');
     const status = document.createElement('span');
@@ -417,7 +432,7 @@ function renderSessions(items) {
     const actions = appendCell(row, '');
     actions.className = 'proxy-actions-cell';
     if (!session.ended_at) {
-      if (session.mode === 'rotation') {
+      if (['rotation', 'auto_rotation'].includes(session.mode)) {
         actions.append(makeButton('Rotate', 'small-button', () => rotateSession(session)));
       }
       actions.append(makeButton('Close', 'small-button', () => closeSession(session)));
@@ -440,7 +455,8 @@ async function loadSessions(preferredSessionId = null) {
     for (const session of activeSessions) {
       const option = document.createElement('option');
       option.value = session.id;
-      option.textContent = `${session.name} · ${session.mode}${session.proxy_name ? ` · ${session.proxy_name}` : ''}`;
+      option.dataset.mode = session.mode;
+      option.textContent = `${session.name} · ${sessionModeLabel(session.mode)}${session.proxy_name ? ` · ${session.proxy_name}` : ''}`;
       options.push(option);
     }
     sessionSelect.replaceChildren(...options);
@@ -459,7 +475,9 @@ function updateRequestSessionState() {
   const hasSession = Boolean(sessionSelect.value);
   proxySelect.disabled = hasSession;
   sessionSelectionNote.textContent = hasSession
-    ? `Requests use the pinned route: ${sessionOption?.textContent || 'selected session'}.`
+    ? sessionOption?.dataset.mode === 'auto_rotation'
+      ? `Requests use the current proxy in ${sessionOption.textContent}; auto-rotation advances after each completed non-429 request.`
+      : `Requests use the pinned route: ${sessionOption?.textContent || 'selected session'}.`
     : 'Select a session to keep its pinned connection for each request.';
 }
 

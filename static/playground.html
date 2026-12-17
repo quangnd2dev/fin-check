@@ -133,7 +133,8 @@
                   <option value="direct">Direct</option>
                   <option value="fixed">Fixed proxy</option>
                   <option value="sticky">Sticky</option>
-                  <option value="rotation">Controlled rotation</option>
+                  <option value="rotation">Controlled rotation (manual)</option>
+                  <option value="auto_rotation">Auto rotation</option>
                 </select>
               </label>
               <label id="sessionProxyField" class="config-field session-proxy-field">
@@ -297,7 +298,7 @@
             <button id="refreshRateLimitsButton" class="button button-quiet" type="button">Refresh</button>
           </div>
         </div>
-        <p class="table-footnote rate-limit-note">Retries are opt-in and bounded; HTTP 429 never triggers automatic proxy rotation. Rotation requires an explicit action on a controlled-rotation session.</p>
+            <p class="table-footnote rate-limit-note">Retries are opt-in and bounded; HTTP 429 never triggers automatic proxy rotation. Controlled rotation is manual; auto-rotation sessions advance only when no 429 occurred.</p>
         <div class="rate-limit-stats">
           <article><span>Requests</span><strong id="rateRequests">0</strong></article>
           <article><span>HTTP 429</span><strong id="rate429">0</strong></article>
