@@ -1,0 +1,71 @@
+# Proxy Testing Agent
+
+A local browser UI backed by a Python FastAPI agent. It executes constrained HTTP/HTTPS requests through a direct connection, a managed proxy, or a persistent test session. Request, session, and health-check metadata persist in SQLite; managed proxy credentials live in the operating-system credential store.
+
+## Requirements
+
+- Python 3.10+
+- Permission to test the configured target
+- A supported OS credential store for saving proxy credentials (macOS Keychain, Windows Credential Manager, or Linux Secret Service/KWallet)
+
+No Node.js runtime is required.
+
+## Setup
+
+1. Create `.env` from the template if it does not exist:
+
+   ```sh
+   [ -e .env ] || cp .env.example .env
+   ```
+
+   `STAGING_API_HOST` is the only target hostname accepted by the request engine and health checker. The browser UI fills this host automatically. Only default HTTP/HTTPS ports are accepted. DNS must resolve to public addresses unless that exact hostname is included in `ALLOWED_PRIVATE_TARGETS` for an explicitly authorized internal test.
+
+   Legacy `FIXED_PROXY_URL` configuration is no longer read. Recreate any proxy configured there in Proxy Manager; managed credentials use the OS credential store. The agent ignores system proxy environment variables.
+
+2. Install Python dependencies:
+
+   ```sh
+   python3 -m pip install -r requirements.txt
+   ```
+
+3. Start the agent and open <http://127.0.0.1:8000>:
+
+   ```sh
+   python3 server.py
+   ```
+
+The agent binds only to `127.0.0.1`. Set `PORT` in `.env` if the default is occupied. The browser UI is served by FastAPI from the same origin; no separate frontend server or CORS configuration is needed.
+
+## Proxy Manager
+
+Create, edit, enable/disable, test, and delete HTTP, HTTPS, and SOCKS5 proxies. Health checks send a HEAD request to `/` on the configured authorized staging host; redirects are not followed. Any upstream HTTP response except proxy-authentication failure (407) indicates connectivity. Latency above 2 seconds is `degraded`; connection errors, timeouts, and 407 are `unavailable`.
+
+Proxy credentials are accepted through a native same-origin form. Frontend JavaScript does not read or echo credential fields. The local agent stores managed credentials only in a supported OS credential store and fails closed if one is unavailable; SQLite keeps only a credential reference. The proxy list and health history never return credentials.
+
+One-off requests can use a managed proxy or direct connection; session requests use their immutable session route. A disabled managed proxy cannot execute requests or health checks. SOCKS5 support is provided by HTTPX's SOCKS extra.
+
+## Sessions
+
+Create direct, fixed-proxy, sticky, and controlled-rotation sessions. Fixed sessions pin the selected enabled proxy. Sticky sessions pin an explicitly selected proxy, or choose the enabled proxy with the lowest latency among proxies whose latest health state is healthy. Rotation sessions require an explicitly ordered pool of 2–20 enabled proxies, with at least two currently healthy. The initial route is the first healthy pool member; the **Rotate** action advances to the next healthy enabled member in that pool. Rotation is manual, never triggered by a 429, and has no automatic failover. Requests using a session cannot override its route. Closing a session prevents further use; active sessions block edits and deletion of every proxy in their pool.
+
+## Request playground and security
+
+The UI supports GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS; scalar query parameters, custom headers, JSON/form/text bodies, and a 1–60 second timeout. Responses are capped at 2 MiB. Redirects are returned but never followed. `Host` is derived from the URL and `Origin` is not added; custom `Host` and `Origin` headers are rejected.
+
+The request URL hostname must match `STAGING_API_HOST`. Do not use this local agent as an unrestricted proxy. Configure only authorized test targets. The rate-limit monitor summarizes upstream attempt frequency, latency, error rate, HTTP 403/429 counts, known rate-limit scope, and parsed `Retry-After` values over a selected window. It stores only recognized scope labels (`ip`, `api_key`, `account`, `global`), never raw response headers. 429 retries are opt-in, limited to GET/HEAD/OPTIONS, capped at three retries and 30 seconds per wait, and use `Retry-After` or exponential backoff with jitter. Retries stay on the same route; a 429 never rotates proxies.
+
+The local page receives a per-process authentication token and is served with `Cache-Control: no-store`. API calls require that token and a valid loopback `Host`; state-changing requests require a matching loopback `Origin`. Managed proxy credentials are not returned by any API response or persisted in browser storage.
+
+## Local storage
+
+SQLite is stored in `data/request_history.sqlite3` by default (`DATA_DIR` can change the directory). Request history contains request ID, method, target host, status, latency, error type, timestamp, proxy mode/ID, session ID, retry count, parsed `Retry-After` seconds, and recognized rate-limit scope only. Attempt-level 403/429 events are also recorded without raw headers. It omits URLs, query parameters, headers, request/response bodies, and credentials. Proxy configuration, session lifecycle and rotation counts, and health checks persist locally; passwords and usernames remain in the OS credential store.
+
+Run focused tests with:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+## Current scope
+
+Implemented: local authentication, destination and redirect restrictions, FastAPI/HTTPX request execution, SQLite request/session/proxy-health/rate-limit history, proxy CRUD, HTTP/HTTPS/SOCKS5 proxies, OS credential storage, direct/fixed/sticky/controlled-rotation sessions, health checks, rate-limit monitoring, and opt-in bounded 429 retries. WebSockets, batch testing, and standalone packaging remain later phases.

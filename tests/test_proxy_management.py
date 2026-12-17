@@ -1,0 +1,345 @@
+import asyncio
+import json
+import socket
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from proxy_agent.app import RequestLimiter, create_app
+from proxy_agent.config import MAX_CONCURRENCY, PORT, STAGING_API_HOST
+from proxy_agent.credentials import (
+    CredentialStoreUnavailable,
+    OSKeyringCredentialStore,
+    build_proxy_url,
+)
+from proxy_agent.engine import RequestPayload, execute_request, validate_request_payload
+from proxy_agent.security import ValidatedTarget, canonical_hostname
+from proxy_agent.storage import SQLiteStore
+
+
+class MemoryCredentials:
+    def __init__(self):
+        self.values = {}
+
+    def set_credentials(self, credential_ref, username, password):
+        self.values[credential_ref] = (username, password)
+
+    def get_credentials(self, credential_ref):
+        if credential_ref not in self.values:
+            raise CredentialStoreUnavailable("missing test credential")
+        return self.values[credential_ref]
+
+    def delete_credentials(self, credential_ref):
+        self.values.pop(credential_ref, None)
+
+
+class FakeExecutor:
+    def __init__(self, results=None):
+        self.calls = []
+        self.results = list(results or [])
+
+    async def __call__(self, payload, target, *, proxy_url=None):
+        self.calls.append((payload, target, proxy_url))
+        if self.results:
+            return self.results.pop(0)
+        return {
+            "status_code": 204,
+            "latency_ms": 125.0,
+            "headers": {},
+            "body": "",
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+
+
+class ASGISyncClient:
+    def __init__(self, app, base_url):
+        self.app = app
+        self.base_url = base_url
+
+    def request(self, method, path, **kwargs):
+        async def send():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app),
+                base_url=self.base_url,
+            ) as client:
+                return await client.request(method, path, **kwargs)
+        return asyncio.run(send())
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def post(self, path, **kwargs):
+        return self.request("POST", path, **kwargs)
+
+    def put(self, path, **kwargs):
+        return self.request("PUT", path, **kwargs)
+
+    def delete(self, path, **kwargs):
+        return self.request("DELETE", path, **kwargs)
+
+
+class ProxyManagementTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.store = SQLiteStore(Path(self.temp_dir.name) / "agent.sqlite3")
+        self.store.initialize()
+        self.vault = MemoryCredentials()
+        self.executor = FakeExecutor()
+        self.app = create_app(
+            history_store=self.store,
+            request_executor=self.executor,
+            credential_store=self.vault,
+        )
+        self.app.state.request_limiter = RequestLimiter(MAX_CONCURRENCY)
+        self.client = ASGISyncClient(self.app, f"http://127.0.0.1:{PORT}")
+        page = self.client.get("/")
+        self.token = page.text.split('name="local-auth-token" content="', 1)[1].split('"', 1)[0]
+        self.headers = {
+            "X-Local-Auth-Token": self.token,
+            "Origin": f"http://127.0.0.1:{PORT}",
+        }
+        self.target = ValidatedTarget(
+            url=f"https://{canonical_hostname(STAGING_API_HOST)}/",
+            hostname=canonical_hostname(STAGING_API_HOST),
+            scheme="https",
+            port=443,
+        )
+        self.target_patch = patch("proxy_agent.app.validate_request_url", return_value=self.target)
+        self.target_patch.start()
+
+    def tearDown(self):
+        self.target_patch.stop()
+        self.temp_dir.cleanup()
+
+    def _create_proxy(self, **overrides):
+        proxy = {
+            "name": "QA proxy",
+            "protocol": "http",
+            "host": "proxy.example.test",
+            "port": 8080,
+            "username": "qa user",
+            "password": "p@ss:word",
+            "enabled": "1",
+            "auth_token": self.token,
+        }
+        proxy.update(overrides)
+        response = self.client.post("/api/proxies", data=proxy, headers={
+            "Origin": f"http://127.0.0.1:{PORT}",
+        })
+        return response
+
+    def test_proxy_credentials_are_separate_and_never_returned(self):
+        created = self._create_proxy()
+        self.assertEqual(created.status_code, 303)
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        stored = self.store.get_proxy_for_use(proxy_id)
+        self.assertEqual(stored["credential_ref"], proxy_id)
+        self.assertEqual(self.vault.values[proxy_id], ("qa user", "p@ss:word"))
+
+        listed = self.client.get("/api/proxies", headers=self.headers).json()["items"][0]
+        serialized = json.dumps(listed)
+        self.assertTrue(listed["has_credentials"])
+        self.assertNotIn("credential_ref", listed)
+        self.assertNotIn("password", listed)
+        self.assertNotIn("username", listed)
+        self.assertNotIn("p@ss:word", serialized)
+        self.assertNotIn("qa user", serialized)
+
+    def test_invalid_proxy_config_and_incomplete_credentials_are_rejected(self):
+        response = self._create_proxy(host="http://proxy.example.test/path")
+        self.assertEqual(response.status_code, 400)
+        response = self._create_proxy(password="")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.store.list_proxies(), [])
+
+    def test_native_proxy_form_requires_body_token_and_origin(self):
+        response = self.client.post("/api/proxies", data={
+            "name": "No token", "protocol": "http", "host": "proxy.example.test", "port": "8080",
+        }, headers={"Origin": f"http://127.0.0.1:{PORT}"})
+        self.assertEqual(response.status_code, 401)
+        response = self.client.post("/api/proxies", data={
+            "name": "Bad origin", "protocol": "http", "host": "proxy.example.test", "port": "8080",
+            "auth_token": self.token,
+        }, headers={"Origin": "http://attacker.example"})
+        self.assertEqual(response.status_code, 403)
+
+    def test_proxy_form_can_replace_and_remove_credentials(self):
+        created = self._create_proxy()
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        changed = self.client.post(f"/api/proxies/{proxy_id}/edit", data={
+            "auth_token": self.token,
+            "name": "Renamed proxy",
+            "protocol": "https",
+            "host": "proxy.example.test",
+            "port": "8443",
+            "enabled": "1",
+            "username": "new user",
+            "password": "new password",
+        }, headers={"Origin": f"http://127.0.0.1:{PORT}"})
+        self.assertEqual(changed.status_code, 303)
+        self.assertEqual(self.vault.values[proxy_id], ("new user", "new password"))
+        self.assertEqual(self.store.get_proxy_for_use(proxy_id)["protocol"], "https")
+
+        removed = self.client.post(f"/api/proxies/{proxy_id}/edit", data={
+            "auth_token": self.token,
+            "name": "Renamed proxy",
+            "protocol": "https",
+            "host": "proxy.example.test",
+            "port": "8443",
+            "enabled": "1",
+            "remove_credentials": "1",
+        }, headers={"Origin": f"http://127.0.0.1:{PORT}"})
+        self.assertEqual(removed.status_code, 303)
+        self.assertIsNone(self.store.get_proxy_for_use(proxy_id)["credential_ref"])
+        self.assertNotIn(proxy_id, self.vault.values)
+
+    def test_proxy_update_disable_delete_and_secret_cleanup(self):
+        created = self._create_proxy()
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        response = self.client.put(f"/api/proxies/{proxy_id}", json={
+            "name": "Disabled QA proxy", "protocol": "https", "host": "proxy.example.test",
+            "port": 8443, "enabled": False,
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        updated = response.json()
+        self.assertFalse(updated["enabled"])
+        self.assertEqual(updated["protocol"], "https")
+        self.assertTrue(updated["has_credentials"])
+
+        deleted = self.client.delete(f"/api/proxies/{proxy_id}", headers=self.headers)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["deleted"], 1)
+        self.assertNotIn(proxy_id, self.vault.values)
+
+    def test_request_uses_managed_proxy_and_records_id_without_credentials(self):
+        created = self._create_proxy()
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        response = self.client.post("/api/request", json={
+            "url": self.target.url,
+            "method": "GET",
+            "proxy_id": proxy_id,
+            "timeout": 4,
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.executor.calls[-1][2], "http://qa%20user:p%40ss%3Aword@proxy.example.test:8080")
+        self.assertEqual(response.json()["proxy_id"], proxy_id)
+        item = self.store.get(response.json()["request_id"])
+        self.assertEqual(item["proxy_mode"], "managed")
+        self.assertNotIn("p@ss:word", json.dumps(item))
+
+    def test_disabled_proxy_cannot_be_used(self):
+        created = self._create_proxy(enabled="")
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        response = self.client.post("/api/request", json={
+            "url": self.target.url, "proxy_id": proxy_id,
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.executor.calls, [])
+
+    def test_health_check_records_latency_status_and_error(self):
+        created = self._create_proxy()
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        healthy = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        self.assertEqual(healthy.status_code, 200)
+        self.assertEqual(healthy.json()["status"], "healthy")
+        self.assertEqual(self.executor.calls[-1][0].method, "HEAD")
+
+        self.executor.results.append({
+            "status_code": None, "latency_ms": 20, "headers": {}, "body": "",
+            "body_encoding": "utf-8", "error": "ConnectError",
+        })
+        failed = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        self.assertEqual(failed.json()["status"], "unavailable")
+        checks = self.client.get(f"/api/proxies/{proxy_id}/health-checks", headers=self.headers).json()["items"]
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(checks[0]["status"], "unavailable")
+        self.assertEqual(checks[0]["error"], "ConnectError")
+
+    def test_health_check_uses_degraded_latency_and_407_status(self):
+        created = self._create_proxy()
+        proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
+        self.executor.results.extend([
+            {"status_code": 200, "latency_ms": 2500, "headers": {}, "body": "", "body_encoding": "utf-8", "error": None},
+            {"status_code": 407, "latency_ms": 25, "headers": {}, "body": "", "body_encoding": "utf-8", "error": None},
+        ])
+        slow = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        auth = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        self.assertEqual(slow.json()["status"], "degraded")
+        self.assertEqual(auth.json()["status"], "unavailable")
+        self.assertEqual(auth.json()["error"], "proxy_auth_required")
+
+    def test_history_schema_migrates_existing_rows(self):
+        old_path = Path(self.temp_dir.name) / "old.sqlite3"
+        import sqlite3
+        with closing(sqlite3.connect(old_path)) as connection:
+            connection.execute("""
+                CREATE TABLE request_history (
+                    request_id TEXT PRIMARY KEY, method TEXT NOT NULL, target_host TEXT NOT NULL,
+                    status_code INTEGER, latency_ms REAL NOT NULL, error TEXT, created_at TEXT NOT NULL
+                )
+            """)
+            connection.execute(
+                "INSERT INTO request_history VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("old-429", "GET", "staging.example.test", 429, 9.0, None, "2025-01-01T00:00:00+00:00"),
+            )
+            connection.commit()
+        store = SQLiteStore(old_path)
+        store.initialize()
+        with closing(sqlite3.connect(old_path)) as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(request_history)")}
+        self.assertIn("proxy_id", columns)
+        self.assertIn("proxy_mode", columns)
+        self.assertIn("session_id", columns)
+        self.assertIn("retry_after_seconds", columns)
+        self.assertIn("rate_limit_scope", columns)
+        self.assertIn("retry_count", columns)
+        summary = store.rate_limit_summary("2024-01-01T00:00:00+00:00", 3600)
+        self.assertEqual(summary["http_429"], 1)
+        self.assertEqual(summary["events"][0]["request_id"], "old-429")
+
+
+class ProxyEngineTests(unittest.TestCase):
+    def test_socks5_proxy_and_explicit_direct_selection(self):
+        target = ValidatedTarget("https://target.example/", "target.example", "https", 443)
+        seen = []
+
+        async def handler(request):
+            seen.append(request)
+            return httpx.Response(200, request=request)
+
+        payload = RequestPayload(url=target.url, direct=True)
+        direct = asyncio.run(execute_request(payload, target, transport=httpx.MockTransport(handler)))
+        self.assertEqual(direct["status_code"], 200)
+        self.assertIsNone(seen[0].extensions.get("proxy"))
+        validate_request_payload(RequestPayload(url=target.url, proxy_id="proxy-id"))
+        with self.assertRaises(ValueError):
+            validate_request_payload(RequestPayload(url=target.url, proxy_id="proxy-id", direct=True))
+
+    def test_socks5_url_and_auth_are_encoded(self):
+        url = build_proxy_url({"protocol": "socks5", "host": "proxy.example", "port": 1080}, ("a:b", "p@ss"))
+        self.assertEqual(url, "socks5://a%3Ab:p%40ss@proxy.example:1080")
+
+    def test_socks5_transport_backend_is_installed(self):
+        async def create_transport():
+            transport = httpx.AsyncHTTPTransport(proxy="socks5://127.0.0.1:1080")
+            await transport.aclose()
+
+        asyncio.run(create_transport())
+
+    def test_keyring_rejects_non_os_backend(self):
+        import keyring
+
+        class InsecureBackend:
+            priority = 1
+
+        with patch.object(keyring, "get_keyring", return_value=InsecureBackend()):
+            with self.assertRaises(CredentialStoreUnavailable):
+                OSKeyringCredentialStore().set_credentials("proxy", "user", "password")
+
+
+if __name__ == "__main__":
+    unittest.main()
