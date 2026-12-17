@@ -28,7 +28,7 @@
         <p class="intro-copy">Check up to 50 test accounts against a configured provider with a staging/test hostname. Requests use its fixed HTTPS login endpoint; at most three run concurrently, with no automatic retries.</p>
         <div class="privacy-note">
           <span class="privacy-icon" aria-hidden="true">i</span>
-          <p><strong>Test accounts only.</strong> Credentials are sent to the local agent and the configured provider. They are not saved in browser storage or request history, displayed in results, or included in exports. Use only provider hosts and accounts you are authorized to test.</p>
+          <p><strong>Test accounts only.</strong> Credentials are sent to the local agent and the configured provider. Passwords appear in the results table for this page session and are omitted from exports. They are not saved in browser storage or request history. Clear results to remove them from the page. Use only provider hosts and accounts you are authorized to test.</p>
         </div>
       </section>
 
@@ -103,6 +103,7 @@
               <tr>
                 <th scope="col" class="number-column">#</th>
                 <th scope="col">Username</th>
+                <th scope="col">Password</th>
                 <th scope="col" class="provider-column">Provider</th>
                 <th scope="col" class="amount-column">Balance</th>
                 <th scope="col" class="check-column">Result</th>

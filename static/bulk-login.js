@@ -231,6 +231,10 @@ function renderAccounts() {
     numberCell.textContent = String(index + 1).padStart(2, '0');
     const usernameCell = document.createElement('td');
     usernameCell.textContent = account.username;
+    const passwordCell = document.createElement('td');
+    passwordCell.className = 'password-cell';
+    passwordCell.textContent = account.password;
+    account.passwordCell = passwordCell;
     const providerCell = document.createElement('td');
     providerCell.textContent = account.provider;
     const balanceCell = document.createElement('td');
@@ -244,7 +248,7 @@ function renderAccounts() {
     const httpCell = document.createElement('td');
     httpCell.textContent = '—';
     account.httpCell = httpCell;
-    row.append(numberCell, usernameCell, providerCell, balanceCell, statusCell, httpCell);
+    row.append(numberCell, usernameCell, passwordCell, providerCell, balanceCell, statusCell, httpCell);
     account.row = row;
     fragment.append(row);
   });
@@ -275,7 +279,6 @@ async function checkAccount(account, runId) {
     account.httpCell.textContent = '—';
   } finally {
     activeControllers.delete(controller);
-    account.password = '';
   }
   if (runId !== checkRun) return;
   renderStatus(account);
@@ -357,6 +360,10 @@ async function importList() {
   }
 
   checkRun += 1;
+  for (const account of accounts) {
+    account.password = '';
+    if (account.passwordField) account.passwordField.value = '';
+  }
   accounts = parsed.records.map((account) => ({
     ...account,
     status: 'queued',
@@ -384,6 +391,7 @@ function stopChecks() {
     if (account.status === 'queued' || account.status === 'checking') {
       account.status = 'stopped';
       account.password = '';
+      if (account.passwordCell) account.passwordCell.textContent = '';
       if (account.statusCell) renderStatus(account);
     }
   }
@@ -413,6 +421,10 @@ stopButton.addEventListener('click', () => {
 clearButton.addEventListener('click', () => {
   importGeneration += 1;
   stopChecks();
+  for (const account of accounts) {
+    account.password = '';
+    if (account.passwordCell) account.passwordCell.textContent = '';
+  }
   accounts = [];
   input.value = '';
   fileInput.value = '';

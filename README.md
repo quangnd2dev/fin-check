@@ -48,7 +48,7 @@ One-off requests can use a managed proxy or direct connection; session requests 
 
 Bulk login checks up to 50 explicitly supplied test accounts against the configured provider's fixed HTTPS `/user/login.aspx` endpoint. The configured hostname must contain a `staging`, `stage`, `test`, `qa`, or `sandbox` label. Paste `username|password|provider` rows or upload CSV; the selected provider is used when a row omits its provider. Each login is a separate POST, with at most three concurrent requests and no automatic retries. Use only hosts and accounts you are authorized to test; the hostname label is a guard, not proof of a staging environment.
 
-Credentials are submitted to the local agent and then to that configured provider. They remain in page memory while queued or in flight, are removed from the page input after parsing, and are not persisted in browser storage or SQLite. The results view and CSV export omit passwords and raw provider responses; SQLite records request metadata only.
+Credentials are submitted to the local agent and then to that configured provider. Passwords remain in page memory and are displayed in the result table until results are cleared or the page closes; the input is cleared after parsing. They are not persisted in browser storage or SQLite. Passwords and raw provider responses are omitted from CSV exports; SQLite records request metadata only.
 
 ## Sessions
 
