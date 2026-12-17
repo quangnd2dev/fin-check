@@ -255,6 +255,75 @@ class SessionManagementTests(unittest.TestCase):
         self.assertEqual(wrapped.json()["proxy_id"], first_id)
         self.assertEqual(wrapped.json()["rotation_count"], 2)
 
+    def test_bulk_login_uses_rotation_session_without_auto_rotating_on_429(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="test-fg", sign="test-sign",
+        )
+        first_id = self.add_proxy("Bulk rotation first", health_latency=20)
+        second_id = self.add_proxy("Bulk rotation second", health_latency=30)
+        session_response = self.client.post("/api/sessions", json={
+            "name": "Bulk rotation",
+            "mode": "rotation",
+            "proxy_ids": [first_id, second_id],
+        }, headers=self.headers)
+        self.assertEqual(session_response.status_code, 200)
+        session = session_response.json()
+        self.executor.response = {
+            "status_code": 429,
+            "latency_ms": 15,
+            "headers": {"retry-after": "10"},
+            "body": "rate limited",
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            limited = self.client.post("/api/bulk-login", json={
+                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                "session_id": session["id"],
+            }, headers=self.headers)
+            self.assertEqual(limited.status_code, 200)
+            self.assertEqual(limited.json()["status"], "failure")
+            self.assertEqual(limited.json()["http_status"], 429)
+            self.assertEqual(len(self.executor.calls), 1)
+            self.assertIn("bulk-rotation-first.proxy.test:8080", self.executor.calls[0][2])
+            still_pinned = self.client.get(f"/api/sessions/{session['id']}", headers=self.headers).json()
+            self.assertEqual(still_pinned["proxy_id"], first_id)
+            self.assertEqual(still_pinned["rotation_count"], 0)
+
+            rotated = self.client.post(f"/api/sessions/{session['id']}/rotate", headers=self.headers)
+            self.assertEqual(rotated.status_code, 200)
+            self.assertEqual(rotated.json()["proxy_id"], second_id)
+            self.executor.response = {
+                "status_code": 200,
+                "latency_ms": 12,
+                "headers": {},
+                "body": '{"status":"OK","code":200,"data":[{"main_balance":"8.00"}]}',
+                "body_encoding": "utf-8",
+                "error": None,
+            }
+            passed = self.client.post("/api/bulk-login", json={
+                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                "session_id": session["id"],
+            }, headers=self.headers)
+            self.assertEqual(passed.status_code, 200)
+            self.assertEqual(passed.json(), {
+                "status": "success", "http_status": 200, "balance": "8.00",
+            })
+            self.assertIn("bulk-rotation-second.proxy.test:8080", self.executor.calls[1][2])
+
+        history = [item for item in self.store.list() if item["session_id"] == session["id"]]
+        self.assertEqual(len(history), 2)
+        self.assertEqual({item["proxy_id"] for item in history}, {first_id, second_id})
+        self.assertEqual({item["proxy_mode"] for item in history}, {"rotation"})
+
     def test_rotation_skips_members_without_healthy_status(self):
         first_id = self.add_proxy("Rotation one", health_latency=10)
         second_id = self.add_proxy("Rotation two")

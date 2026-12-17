@@ -48,6 +48,17 @@
             </select>
           </label>
         </div>
+        <div class="bulk-session-controls">
+          <label class="config-field">Connection session
+            <select id="bulkSessionSelect">
+              <option value="">Direct connection (no session)</option>
+            </select>
+          </label>
+          <button id="refreshBulkSessionsButton" class="button button-quiet" type="button">Refresh sessions</button>
+          <button id="rotateBulkSessionButton" class="button button-quiet" type="button" hidden disabled>Rotate session</button>
+        </div>
+        <p id="bulkSessionNote" class="table-footnote">Bulk login uses a direct connection until a session is selected. Rotation is manual; HTTP 429 never rotates or retries.</p>
+        <p id="bulkSessionFeedback" class="feedback bulk-session-feedback" role="status" aria-live="polite"></p>
         <label class="input-label" for="accountInput">Paste accounts</label>
         <textarea id="accountInput" class="bulk-login-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="qa-user-1|test-password-1|rikvip&#10;qa-user-2|test-password-2&#10;&#10;One account per line. If the provider is omitted, the default provider is used."></textarea>
         <div class="input-footer">

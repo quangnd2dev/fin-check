@@ -78,6 +78,7 @@ class BulkLoginPayload(BaseModel):
     provider: str = Field(min_length=1, max_length=64)
     username: str = Field(min_length=1, max_length=256)
     password: str = Field(min_length=1, max_length=256)
+    session_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _validated_proxy_config(data):
@@ -442,11 +443,41 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Bulk-login request exceeds the size limit.") from error
 
+        proxy_url = ""
+        proxy_id = None
+        proxy_mode = "direct"
+        if payload.session_id:
+            session = store.get_session(payload.session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="Session not found.")
+            if session["ended_at"] is not None:
+                raise HTTPException(status_code=409, detail="Session is closed.")
+            if session["mode"] != "direct":
+                proxy_id = session["proxy_id"]
+                proxy_mode = session["mode"]
+                if not proxy_id:
+                    raise HTTPException(status_code=409, detail="Session proxy is unavailable.")
+            if proxy_id:
+                proxy = store.get_proxy_for_use(proxy_id)
+                if proxy is None:
+                    raise HTTPException(status_code=409, detail="Session proxy is unavailable.")
+                if not proxy["enabled"]:
+                    raise HTTPException(status_code=409, detail="Selected proxy is disabled.")
+                try:
+                    credentials = (
+                        credential_store.get_credentials(proxy["credential_ref"])
+                        if proxy["credential_ref"]
+                        else None
+                    )
+                    proxy_url = build_proxy_url(proxy, credentials)
+                except CredentialStoreUnavailable as error:
+                    raise HTTPException(status_code=503, detail=str(error)) from error
+
         limiter = request.app.state.request_limiter
         if not await limiter.acquire():
             raise HTTPException(status_code=429, detail="Request concurrency limit reached.")
         try:
-            result = await request.app.state.request_executor(request_payload, target, proxy_url="")
+            result = await request.app.state.request_executor(request_payload, target, proxy_url=proxy_url)
         finally:
             await limiter.release()
 
@@ -476,9 +507,9 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
             "latency_ms": result["latency_ms"],
             "error": result.get("error"),
             "created_at": created_at,
-            "proxy_id": None,
-            "proxy_mode": "direct",
-            "session_id": None,
+            "proxy_id": proxy_id,
+            "proxy_mode": proxy_mode,
+            "session_id": payload.session_id,
             "retry_after_seconds": retry_after_seconds,
             "rate_limit_scope": rate_limit_scope,
             "retry_count": 0,

@@ -3,6 +3,11 @@ const input = document.querySelector('#accountInput');
 const fileInput = document.querySelector('#csvFile');
 const fileName = document.querySelector('#fileName');
 const providerSelect = document.querySelector('#providerSelect');
+const bulkSessionSelect = document.querySelector('#bulkSessionSelect');
+const refreshBulkSessionsButton = document.querySelector('#refreshBulkSessionsButton');
+const rotateBulkSessionButton = document.querySelector('#rotateBulkSessionButton');
+const bulkSessionNote = document.querySelector('#bulkSessionNote');
+const bulkSessionFeedback = document.querySelector('#bulkSessionFeedback');
 const runButton = document.querySelector('#runButton');
 const stopButton = document.querySelector('#stopButton');
 const clearButton = document.querySelector('#clearButton');
@@ -29,6 +34,8 @@ let checkRun = 0;
 let importGeneration = 0;
 let isRunning = false;
 const activeControllers = new Set();
+const sessionsById = new Map();
+let isRotatingSession = false;
 
 if (configuredProviders.length) providerSelect.value = configuredProviders[0];
 runButton.disabled = configuredProviders.length === 0;
@@ -49,6 +56,71 @@ async function readApiResult(response) {
   }
   if (!response.ok) throw new Error(result.detail || 'The login request failed.');
   return result;
+}
+
+function sessionOptionLabel(session) {
+  return `${session.name} · ${session.mode}${session.proxy_name ? ` · ${session.proxy_name}` : ''}`;
+}
+
+function updateBulkSessionControls() {
+  const session = sessionsById.get(bulkSessionSelect.value);
+  const canRotate = session?.mode === 'rotation';
+  rotateBulkSessionButton.hidden = !canRotate;
+  rotateBulkSessionButton.disabled = !canRotate || isRotatingSession;
+
+  if (!session) {
+    bulkSessionNote.textContent = 'Direct connection. Rotation is manual; HTTP 429 never rotates or retries.';
+  } else if (session.mode === 'rotation') {
+    bulkSessionNote.textContent = `Rotation session currently uses ${session.proxy_name || 'its pinned proxy'}. Rotate changes subsequent login requests; requests already executing keep their selected route. HTTP 429 never rotates or retries.`;
+  } else {
+    const route = session.mode === 'direct' ? 'a direct connection' : (session.proxy_name || 'its pinned proxy');
+    bulkSessionNote.textContent = `${session.mode} session uses ${route}. HTTP 429 never rotates or retries.`;
+  }
+}
+
+async function loadBulkSessions(preferredSessionId = bulkSessionSelect.value) {
+  try {
+    const response = await apiFetch('/api/sessions?limit=100&active_only=true');
+    const result = await readApiResult(response);
+    const options = [new Option('Direct connection (no session)', '')];
+    sessionsById.clear();
+    for (const session of result.items) {
+      sessionsById.set(session.id, session);
+      const option = document.createElement('option');
+      option.value = session.id;
+      option.textContent = sessionOptionLabel(session);
+      options.push(option);
+    }
+    bulkSessionSelect.replaceChildren(...options);
+    bulkSessionSelect.value = sessionsById.has(preferredSessionId) ? preferredSessionId : '';
+    bulkSessionFeedback.textContent = '';
+  } catch (error) {
+    bulkSessionFeedback.textContent = error instanceof Error ? error.message : 'Unable to load active sessions.';
+  }
+  updateBulkSessionControls();
+}
+
+async function rotateBulkSession() {
+  const session = sessionsById.get(bulkSessionSelect.value);
+  if (!session || session.mode !== 'rotation' || isRotatingSession) return;
+
+  isRotatingSession = true;
+  updateBulkSessionControls();
+  try {
+    const response = await apiFetch(`/api/sessions/${encodeURIComponent(session.id)}/rotate`, {
+      method: 'POST',
+    });
+    const updated = await readApiResult(response);
+    sessionsById.set(updated.id, updated);
+    const option = [...bulkSessionSelect.options].find((item) => item.value === updated.id);
+    if (option) option.textContent = sessionOptionLabel(updated);
+    bulkSessionFeedback.textContent = `Rotated ${updated.name} to ${updated.proxy_name || 'the next healthy proxy'}.`;
+  } catch (error) {
+    bulkSessionFeedback.textContent = error instanceof Error ? error.message : 'Unable to rotate session.';
+  } finally {
+    isRotatingSession = false;
+    updateBulkSessionControls();
+  }
 }
 
 function normalizeAccount(usernameValue, passwordValue, providerValue, fallbackProvider) {
@@ -167,6 +239,8 @@ function setRunning(running) {
   input.disabled = running;
   fileInput.disabled = running;
   providerSelect.disabled = running || configuredProviders.length === 0;
+  bulkSessionSelect.disabled = running;
+  refreshBulkSessionsButton.disabled = running;
 }
 
 function renderStatus(account) {
@@ -256,7 +330,7 @@ function renderAccounts() {
   refreshVisibleRows();
 }
 
-async function checkAccount(account, runId) {
+async function checkAccount(account, runId, sessionId) {
   const controller = new AbortController();
   activeControllers.add(controller);
   try {
@@ -267,6 +341,7 @@ async function checkAccount(account, runId) {
         provider: account.provider,
         username: account.username,
         password: account.password,
+        session_id: sessionId,
       }),
       signal: controller.signal,
     });
@@ -287,6 +362,7 @@ async function checkAccount(account, runId) {
 
 async function runChecks() {
   const runId = checkRun;
+  const sessionId = bulkSessionSelect.value || null;
   let nextIndex = 0;
   setRunning(true);
   const workerCount = Math.min(MAX_CONCURRENCY, accounts.length);
@@ -298,7 +374,7 @@ async function runChecks() {
       account.status = 'checking';
       renderStatus(account);
       refreshVisibleRows();
-      await checkAccount(account, runId);
+      await checkAccount(account, runId, sessionId);
     }
   });
   await Promise.all(workers);
@@ -436,6 +512,9 @@ clearButton.addEventListener('click', () => {
   renderAccounts();
 });
 exportButton.addEventListener('click', exportResults);
+bulkSessionSelect.addEventListener('change', updateBulkSessionControls);
+refreshBulkSessionsButton.addEventListener('click', () => { void loadBulkSessions(); });
+rotateBulkSessionButton.addEventListener('click', () => { void rotateBulkSession(); });
 providerFilter.addEventListener('change', refreshVisibleRows);
 statusFilter.addEventListener('change', refreshVisibleRows);
 resetFiltersButton.addEventListener('click', () => {
@@ -445,3 +524,4 @@ resetFiltersButton.addEventListener('click', () => {
 });
 
 renderAccounts();
+void loadBulkSessions();
