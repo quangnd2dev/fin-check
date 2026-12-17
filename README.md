@@ -44,6 +44,12 @@ Proxy credentials are accepted through a native same-origin form. Frontend JavaS
 
 One-off requests can use a managed proxy or direct connection; session requests use their immutable session route. A disabled managed proxy cannot execute requests or health checks. SOCKS5 support is provided by HTTPX's SOCKS extra.
 
+## Bulk login
+
+Bulk login checks up to 50 explicitly supplied test accounts against the configured provider's fixed HTTPS `/user/login.aspx` endpoint. The configured hostname must contain a `staging`, `stage`, `test`, `qa`, or `sandbox` label. Paste `username|password|provider` rows or upload CSV; the selected provider is used when a row omits its provider. Each login is a separate POST, with at most three concurrent requests and no automatic retries. Use only hosts and accounts you are authorized to test; the hostname label is a guard, not proof of a staging environment.
+
+Credentials are submitted to the local agent and then to that configured provider. They remain in page memory while queued or in flight, are removed from the page input after parsing, and are not persisted in browser storage or SQLite. The results view and CSV export omit passwords and raw provider responses; SQLite records request metadata only.
+
 ## Sessions
 
 Create direct, fixed-proxy, sticky, and controlled-rotation sessions. Fixed sessions pin the selected enabled proxy. Sticky sessions pin an explicitly selected proxy, or choose the enabled proxy with the lowest latency among proxies whose latest health state is healthy. Rotation sessions require an explicitly ordered pool of 2–20 enabled proxies, with at least two currently healthy. The initial route is the first healthy pool member; the **Rotate** action advances to the next healthy enabled member in that pool. Rotation is manual, never triggered by a 429, and has no automatic failover. Requests using a session cannot override its route. Closing a session prevents further use; active sessions block edits and deletion of every proxy in their pool.

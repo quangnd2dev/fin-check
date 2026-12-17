@@ -161,3 +161,50 @@ td { min-height: 44px; padding: 11px 12px; border-top: 1px solid #edf0f3; color:
 .provider-dialog::backdrop { background: rgb(20 34 52 / 40%); }
 .provider-dialog h2 { margin: 0 0 14px; font-size: 18px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin: 16px 0 0; }
+.topbar { gap: 12px; }
+.topbar-nav { display: flex; align-items: center; gap: 16px; }
+.topbar-nav .brand { font-size: 12px; font-weight: 600; white-space: nowrap; }
+.bulk-login-input { margin-top: 16px; }
+.bulk-login-textarea { display: block; width: 100%; min-height: 142px; resize: vertical; padding: 14px 15px; border: 1px solid #dfe4eb; border-radius: 8px; outline: none; background: #fcfcfd; color: var(--ink); font: 12px/1.8 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.bulk-login-textarea::placeholder { color: #a1a9b3; }
+.bulk-login-textarea:focus { border-color: #8aa9ed; box-shadow: 0 0 0 3px rgb(49 95 206 / 10%); }
+.input-label { display: block; margin: 22px 0 9px; color: #414d5b; font-size: 12px; font-weight: 650; }
+.input-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 10px; }
+.helper-copy, .file-name { color: #89919b; font-size: 11px; }
+.file-picker { position: relative; display: inline-flex; align-items: center; gap: 6px; color: var(--accent); font-size: 11px; font-weight: 650; cursor: pointer; }
+.file-picker:hover { color: var(--accent-dark); }
+.file-picker span { font-size: 15px; }
+.file-picker input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; clip-path: inset(50%); }
+.file-picker:focus-within { outline: 2px solid #8aa9ed; outline-offset: 4px; border-radius: 2px; }
+.file-name { min-height: 0; margin: 0; }
+.file-name:not(:empty) { padding-top: 8px; }
+.bulk-login-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.bulk-login-actions .feedback { flex-basis: 100%; min-height: 16px; }
+.bulk-login-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.bulk-login-filters .filter-field { display: flex; flex-direction: column; gap: 6px; color: #687380; font-size: 10px; font-weight: 650; }
+.bulk-login-filters select { min-width: 160px; min-height: 36px; padding: 0 10px; border: 1px solid #dfe4eb; border-radius: 7px; background: white; color: var(--ink); font: inherit; font-size: 11px; }
+.status-pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 9px; border-radius: 99px; background: #f2f4f6; color: #737d88; font-size: 10px; font-weight: 600; white-space: nowrap; }
+.status-pill .status-dot { background: #a3aab4; }
+.status-pill.status-success { background: #eff8f3; color: #27764f; }
+.status-pill.status-success .status-dot { background: #47a27e; }
+.status-pill.status-failure { background: #fff1f0; color: #a8433e; }
+.status-pill.status-failure .status-dot { background: #d4675f; }
+.status-pill.status-error { background: #fff7e9; color: #8a642a; }
+.status-pill.status-error .status-dot { background: #d39a36; }
+.status-pill.status-checking { background: var(--soft-blue); color: var(--accent); }
+.status-pill.status-checking .status-dot { background: var(--accent); }
+.status-pill.status-stopped { background: #f2f4f6; color: #737d88; }
+.status-spinner { width: 10px; height: 10px; flex: 0 0 auto; border: 1.5px solid #c7d5f1; border-top-color: var(--accent); border-radius: 50%; animation: status-spin .8s linear infinite; }
+@keyframes status-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .status-spinner { animation-duration: 2s; } }
+@media (max-width: 700px) {
+  .topbar { height: auto; min-height: 64px; padding: 10px 0; flex-wrap: wrap; }
+  .topbar-nav { order: 3; width: 100%; justify-content: space-between; gap: 10px; }
+  .input-footer { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .bulk-login-actions { align-items: flex-start; }
+  .bulk-login-actions .feedback { flex-basis: 100%; }
+  .bulk-login-filters { align-items: stretch; }
+  .bulk-login-filters .filter-field { flex: 1; min-width: 110px; }
+  .bulk-login-filters select { min-width: 0; width: 100%; }
+  .results-caption { max-width: 150px; text-align: right; line-height: 1.4; }
+}

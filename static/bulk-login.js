@@ -1,0 +1,435 @@
+const authToken = document.querySelector('meta[name="local-auth-token"]')?.content || '';
+const input = document.querySelector('#accountInput');
+const fileInput = document.querySelector('#csvFile');
+const fileName = document.querySelector('#fileName');
+const providerSelect = document.querySelector('#providerSelect');
+const runButton = document.querySelector('#runButton');
+const stopButton = document.querySelector('#stopButton');
+const clearButton = document.querySelector('#clearButton');
+const exportButton = document.querySelector('#exportButton');
+const providerFilter = document.querySelector('#providerFilter');
+const statusFilter = document.querySelector('#statusFilter');
+const resetFiltersButton = document.querySelector('#resetFiltersButton');
+const inputFeedback = document.querySelector('#inputFeedback');
+const rowCount = document.querySelector('#rowCount');
+const tableBody = document.querySelector('#accountRows');
+const emptyState = document.querySelector('#emptyState');
+const emptyTitle = document.querySelector('#emptyTitle');
+const emptyDescription = document.querySelector('#emptyDescription');
+
+const MAX_ACCOUNTS = 50;
+const MAX_CONCURRENCY = 3;
+const MAX_CREDENTIAL_LENGTH = 256;
+const configuredProviders = [...providerSelect.options]
+  .filter((option) => option.value && !option.disabled)
+  .map((option) => option.value);
+let selectedFile = null;
+let accounts = [];
+let checkRun = 0;
+let importGeneration = 0;
+let isRunning = false;
+const activeControllers = new Set();
+
+if (configuredProviders.length) providerSelect.value = configuredProviders[0];
+runButton.disabled = configuredProviders.length === 0;
+providerSelect.disabled = configuredProviders.length === 0;
+
+async function apiFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set('X-Local-Auth-Token', authToken);
+  return fetch(path, { ...options, headers });
+}
+
+async function readApiResult(response) {
+  let result = {};
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error('The local agent returned an invalid response.');
+  }
+  if (!response.ok) throw new Error(result.detail || 'The login request failed.');
+  return result;
+}
+
+function normalizeAccount(usernameValue, passwordValue, providerValue, fallbackProvider) {
+  const username = String(usernameValue ?? '').trim();
+  const password = String(passwordValue ?? '');
+  const provider = String(providerValue || fallbackProvider || '').trim().toLowerCase();
+  if (
+    !username
+    || !password
+    || username.length > MAX_CREDENTIAL_LENGTH
+    || password.length > MAX_CREDENTIAL_LENGTH
+    || !configuredProviders.includes(provider)
+  ) return null;
+  return { username, password, provider };
+}
+
+function parsePastedList(text, fallbackProvider) {
+  const records = [];
+  let skipped = 0;
+  for (const line of text.split(/\r\n?|\n/)) {
+    if (!line.trim()) continue;
+    const firstSeparator = line.indexOf('|');
+    if (firstSeparator < 0) {
+      skipped += 1;
+      continue;
+    }
+    const lastSeparator = line.lastIndexOf('|');
+    const hasProvider = lastSeparator > firstSeparator;
+    const account = normalizeAccount(
+      line.slice(0, firstSeparator),
+      line.slice(firstSeparator + 1, hasProvider ? lastSeparator : undefined),
+      hasProvider ? line.slice(lastSeparator + 1) : '',
+      fallbackProvider,
+    );
+    if (!account) {
+      skipped += 1;
+      continue;
+    }
+    records.push(account);
+  }
+  return { records, skipped };
+}
+
+function parseCsvRows(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (character === '"' && text[index + 1] === '"') {
+        cell += '"';
+        index += 1;
+      } else if (character === '"') {
+        quoted = false;
+      } else {
+        cell += character;
+      }
+    } else if (character === '"' && cell.length === 0) {
+      quoted = true;
+    } else if (character === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (character === '\n' || character === '\r') {
+      row.push(cell);
+      if (row.some((value) => value.trim())) rows.push(row);
+      row = [];
+      cell = '';
+      if (character === '\r' && text[index + 1] === '\n') index += 1;
+    } else {
+      cell += character;
+    }
+  }
+  if (quoted) throw new Error('CSV has an unclosed quoted value.');
+  row.push(cell);
+  if (row.some((value) => value.trim())) rows.push(row);
+  return rows;
+}
+
+function parseCsv(text, fallbackProvider) {
+  const rows = parseCsvRows(text);
+  if (!rows.length) return { records: [], skipped: 0 };
+  const header = rows[0].map((value) => value.trim().replace(/^\uFEFF/, '').toLowerCase());
+  const usernameHeaders = ['username', 'user', 'login', 'account'];
+  const passwordHeaders = ['password', 'pass'];
+  const providerHeaders = ['provider'];
+  const usernameColumn = header.findIndex((value) => usernameHeaders.includes(value));
+  const passwordColumn = header.findIndex((value) => passwordHeaders.includes(value));
+  const providerColumn = header.findIndex((value) => providerHeaders.includes(value));
+  const hasHeader = usernameColumn >= 0 && passwordColumn >= 0;
+  const start = hasHeader ? 1 : 0;
+  const records = [];
+  let skipped = 0;
+  for (let index = start; index < rows.length; index += 1) {
+    const values = rows[index];
+    const account = normalizeAccount(
+      values[hasHeader ? usernameColumn : 0] || '',
+      values[hasHeader ? passwordColumn : 1] || '',
+      hasHeader && providerColumn >= 0 ? values[providerColumn] || '' : values[2] || '',
+      fallbackProvider,
+    );
+    if (!account) {
+      skipped += 1;
+      continue;
+    }
+    records.push(account);
+  }
+  return { records, skipped };
+}
+
+function setRunning(running) {
+  isRunning = running;
+  runButton.disabled = running || configuredProviders.length === 0;
+  stopButton.disabled = !running;
+  input.disabled = running;
+  fileInput.disabled = running;
+  providerSelect.disabled = running || configuredProviders.length === 0;
+}
+
+function renderStatus(account) {
+  const labels = {
+    queued: 'Queued',
+    checking: 'Checking',
+    success: 'Success',
+    failure: 'Failure',
+    error: 'Request error',
+    stopped: 'Stopped',
+  };
+  const pill = document.createElement('span');
+  pill.className = `status-pill status-${account.status}`;
+  const dot = document.createElement('span');
+  if (account.status === 'checking') {
+    dot.className = 'status-spinner';
+  } else {
+    dot.className = 'status-dot';
+  }
+  dot.setAttribute('aria-hidden', 'true');
+  const label = document.createElement('span');
+  label.textContent = labels[account.status] || 'Unknown';
+  pill.append(dot, label);
+  account.statusCell.replaceChildren(pill);
+}
+
+function getVisibleAccounts() {
+  return accounts.filter((account) =>
+    (!providerFilter.value || account.provider === providerFilter.value)
+    && (!statusFilter.value || account.status === statusFilter.value));
+}
+
+function refreshVisibleRows() {
+  let visibleCount = 0;
+  for (const account of accounts) {
+    const visible = (!providerFilter.value || account.provider === providerFilter.value)
+      && (!statusFilter.value || account.status === statusFilter.value);
+    account.row.hidden = !visible;
+    if (visible) visibleCount += 1;
+  }
+  rowCount.textContent = visibleCount === accounts.length
+    ? String(visibleCount)
+    : `${visibleCount}/${accounts.length}`;
+  if (accounts.length === 0) {
+    emptyTitle.textContent = 'No accounts yet';
+    emptyDescription.textContent = 'Paste test accounts or choose a CSV to start.';
+  } else if (visibleCount === 0) {
+    emptyTitle.textContent = 'No matching results';
+    emptyDescription.textContent = 'Change or reset the filters to show accounts.';
+  }
+  emptyState.hidden = visibleCount > 0;
+  exportButton.disabled = visibleCount === 0;
+  resetFiltersButton.disabled = !providerFilter.value && !statusFilter.value;
+}
+
+function renderAccounts() {
+  const fragment = document.createDocumentFragment();
+  accounts.forEach((account, index) => {
+    const row = document.createElement('tr');
+    const numberCell = document.createElement('td');
+    numberCell.className = 'number-column';
+    numberCell.textContent = String(index + 1).padStart(2, '0');
+    const usernameCell = document.createElement('td');
+    usernameCell.textContent = account.username;
+    const providerCell = document.createElement('td');
+    providerCell.textContent = account.provider;
+    const balanceCell = document.createElement('td');
+    balanceCell.className = 'amount-column';
+    balanceCell.textContent = '—';
+    account.balanceCell = balanceCell;
+    const statusCell = document.createElement('td');
+    statusCell.setAttribute('aria-live', 'polite');
+    account.statusCell = statusCell;
+    renderStatus(account);
+    const httpCell = document.createElement('td');
+    httpCell.textContent = '—';
+    account.httpCell = httpCell;
+    row.append(numberCell, usernameCell, providerCell, balanceCell, statusCell, httpCell);
+    account.row = row;
+    fragment.append(row);
+  });
+  tableBody.replaceChildren(fragment);
+  refreshVisibleRows();
+}
+
+async function checkAccount(account, runId) {
+  const controller = new AbortController();
+  activeControllers.add(controller);
+  try {
+    const response = await apiFetch('/api/bulk-login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider: account.provider,
+        username: account.username,
+        password: account.password,
+      }),
+      signal: controller.signal,
+    });
+    const result = await readApiResult(response);
+    account.status = result.status;
+    account.httpCell.textContent = result.http_status == null ? '—' : String(result.http_status);
+    account.balanceCell.textContent = result.balance ?? '—';
+  } catch (error) {
+    account.status = 'error';
+    account.httpCell.textContent = '—';
+  } finally {
+    activeControllers.delete(controller);
+    account.password = '';
+  }
+  if (runId !== checkRun) return;
+  renderStatus(account);
+  refreshVisibleRows();
+}
+
+async function runChecks() {
+  const runId = checkRun;
+  let nextIndex = 0;
+  setRunning(true);
+  const workerCount = Math.min(MAX_CONCURRENCY, accounts.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (runId === checkRun) {
+      const account = accounts[nextIndex];
+      nextIndex += 1;
+      if (!account) return;
+      account.status = 'checking';
+      renderStatus(account);
+      refreshVisibleRows();
+      await checkAccount(account, runId);
+    }
+  });
+  await Promise.all(workers);
+  if (runId !== checkRun) return;
+  setRunning(false);
+  const successful = accounts.filter((account) => account.status === 'success').length;
+  inputFeedback.textContent = `Finished: ${successful} of ${accounts.length} successful. ${accounts.length - successful} failed or had request errors.`;
+}
+
+function csvCell(value) {
+  let text = String(value ?? '');
+  if (/^[\t\r\n ]*[=+@-]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function exportResults() {
+  const visible = getVisibleAccounts();
+  if (!visible.length) return;
+  const labels = { queued: 'Queued', checking: 'Checking', success: 'Success', failure: 'Failure', error: 'Request error', stopped: 'Stopped' };
+  const rows = [
+    ['Username', 'Provider', 'Balance', 'Status', 'HTTP status'],
+    ...visible.map((account) => [
+      account.username,
+      account.provider,
+      account.balanceCell.textContent === '—' ? '' : account.balanceCell.textContent,
+      labels[account.status] || 'Unknown',
+      account.httpCell.textContent === '—' ? '' : account.httpCell.textContent,
+    ]),
+  ];
+  const blob = new Blob([`\uFEFF${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}`], { type: 'text/csv;charset=utf-8' });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = objectUrl;
+  link.download = `bulk-login-results-${new Date().toISOString().replace(/[:.]/g, '-')}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+async function importList() {
+  if (isRunning) return;
+  inputFeedback.textContent = '';
+  const generation = ++importGeneration;
+  const fallbackProvider = providerSelect.value;
+  let parsed;
+  try {
+    parsed = selectedFile
+      ? parseCsv(await selectedFile.text(), fallbackProvider)
+      : parsePastedList(input.value, fallbackProvider);
+  } catch (error) {
+    if (generation === importGeneration) inputFeedback.textContent = error.message || 'Could not read this CSV file.';
+    return;
+  }
+  if (generation !== importGeneration) return;
+  if (parsed.records.length > MAX_ACCOUNTS) {
+    inputFeedback.textContent = `Limit each run to ${MAX_ACCOUNTS} accounts; ${parsed.records.length} valid rows were found.`;
+    return;
+  }
+
+  checkRun += 1;
+  accounts = parsed.records.map((account) => ({
+    ...account,
+    status: 'queued',
+    amount: null,
+    statusCell: null,
+    balanceCell: null,
+    httpCell: null,
+  }));
+  input.value = '';
+  fileInput.value = '';
+  selectedFile = null;
+  fileName.textContent = '';
+  renderAccounts();
+  inputFeedback.textContent = accounts.length
+    ? `Loaded ${accounts.length} test accounts${parsed.skipped ? ` · skipped ${parsed.skipped} invalid rows` : ''}.`
+    : `No valid rows found${parsed.skipped ? ` · skipped ${parsed.skipped} invalid rows` : ''}.`;
+  if (accounts.length) await runChecks();
+}
+
+function stopChecks() {
+  checkRun += 1;
+  for (const controller of activeControllers) controller.abort();
+  activeControllers.clear();
+  for (const account of accounts) {
+    if (account.status === 'queued' || account.status === 'checking') {
+      account.status = 'stopped';
+      account.password = '';
+      if (account.statusCell) renderStatus(account);
+    }
+  }
+  setRunning(false);
+  refreshVisibleRows();
+}
+
+fileInput.addEventListener('change', () => {
+  importGeneration += 1;
+  selectedFile = fileInput.files && fileInput.files[0] ? fileInput.files[0] : null;
+  fileName.textContent = selectedFile ? `Selected file: ${selectedFile.name}` : '';
+  inputFeedback.textContent = '';
+});
+input.addEventListener('input', () => {
+  importGeneration += 1;
+  if (selectedFile) {
+    selectedFile = null;
+    fileInput.value = '';
+    fileName.textContent = '';
+  }
+});
+runButton.addEventListener('click', () => { void importList(); });
+stopButton.addEventListener('click', () => {
+  stopChecks();
+  inputFeedback.textContent = 'Queued requests stopped. Requests already sent may still finish upstream.';
+});
+clearButton.addEventListener('click', () => {
+  importGeneration += 1;
+  stopChecks();
+  accounts = [];
+  input.value = '';
+  fileInput.value = '';
+  selectedFile = null;
+  fileName.textContent = '';
+  inputFeedback.textContent = '';
+  providerFilter.value = '';
+  statusFilter.value = '';
+  renderAccounts();
+});
+exportButton.addEventListener('click', exportResults);
+providerFilter.addEventListener('change', refreshVisibleRows);
+statusFilter.addEventListener('change', refreshVisibleRows);
+resetFiltersButton.addEventListener('click', () => {
+  providerFilter.value = '';
+  statusFilter.value = '';
+  refreshVisibleRows();
+});
+
+renderAccounts();

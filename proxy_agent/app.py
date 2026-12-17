@@ -50,6 +50,7 @@ PROXY_EDIT_FORM_PATH = re.compile(r"^/api/proxies/[^/]+/edit$")
 HEALTH_CHECK_TIMEOUT = 10
 DEGRADED_LATENCY_MS = 2000
 MAX_RETRY_DELAY_SECONDS = 30
+BULK_LOGIN_TEST_HOST_PATTERN = re.compile(r"(?:^|[.-])(?:staging|stage|test|qa|sandbox)(?:[.-]|$)")
 
 
 class ProxyConfig(BaseModel):
@@ -69,6 +70,14 @@ class SessionConfig(BaseModel):
     mode: str = Field(pattern=r"^(direct|fixed|sticky|rotation)$")
     proxy_id: str | None = Field(default=None, min_length=1, max_length=64)
     proxy_ids: list[str] = Field(default_factory=list, max_length=20)
+
+
+class BulkLoginPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+    username: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=1, max_length=256)
 
 
 def _validated_proxy_config(data):
@@ -301,7 +310,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if is_api or request.url.path in {"/", "/index.html", "/playground"}:
+        if is_api or request.url.path in {"/", "/index.html", "/playground", "/bulk-login"}:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -386,6 +395,138 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         store.save_provider(provider, hostname, _now(), **extras)
         return RedirectResponse("/?saved=1", status_code=303)
 
+    @app.post("/api/bulk-login")
+    async def bulk_login(request: Request):
+        try:
+            values = await request.json()
+        except (UnicodeDecodeError, ValueError) as error:
+            raise HTTPException(status_code=400, detail="Invalid bulk-login request.") from error
+        try:
+            payload = BulkLoginPayload.model_validate(values)
+        except ValidationError as error:
+            raise HTTPException(status_code=400, detail="Invalid bulk-login request.") from error
+
+        username = payload.username.strip()
+        provider_name = payload.provider.strip().lower()
+        if not username:
+            raise HTTPException(status_code=400, detail="Username cannot be empty.")
+        if provider_name not in PROVIDERS:
+            raise HTTPException(status_code=400, detail="Unknown provider.")
+        provider_config = store.get_provider(provider_name)
+        if provider_config is None or not all(provider_config.get(field) for field in PROVIDER_FIELDS):
+            raise HTTPException(status_code=409, detail="Configure this provider before bulk login.")
+        if not BULK_LOGIN_TEST_HOST_PATTERN.search(provider_config["hostname"]):
+            raise HTTPException(status_code=409, detail="Bulk login requires a staging/test hostname.")
+
+        login_url = f"https://{provider_config['hostname']}/user/login.aspx"
+        try:
+            target = validate_request_url(login_url)
+        except UnsafeDestination as error:
+            raise HTTPException(status_code=403, detail="Configured target is not permitted.") from error
+
+        request_payload = RequestPayload(
+            url=login_url,
+            method="POST",
+            headers={"Accept": "application/json"},
+            body_type="json",
+            body={
+                "username": username,
+                "password": payload.password,
+                **{field: provider_config[field] for field in PROVIDER_FIELDS},
+            },
+            timeout=30,
+            max_retries=0,
+        )
+        try:
+            validate_request_payload(request_payload)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Bulk-login request exceeds the size limit.") from error
+
+        limiter = request.app.state.request_limiter
+        if not await limiter.acquire():
+            raise HTTPException(status_code=429, detail="Request concurrency limit reached.")
+        try:
+            result = await request.app.state.request_executor(request_payload, target, proxy_url="")
+        finally:
+            await limiter.release()
+
+        response_headers = result.get("headers") or {}
+        status_code = result.get("status_code")
+        retry_after_seconds = _retry_after_seconds(response_headers)
+        rate_limit_scope = _rate_limit_scope(response_headers, status_code)
+        created_at = _now()
+        request_id = uuid.uuid4().hex
+        rate_limit_events = []
+        if status_code in {403, 429}:
+            rate_limit_events.append({
+                "request_id": request_id,
+                "attempt_number": 1,
+                "target_host": target.hostname,
+                "status_code": status_code,
+                "latency_ms": result["latency_ms"],
+                "retry_after_seconds": retry_after_seconds,
+                "rate_limit_scope": rate_limit_scope,
+                "created_at": created_at,
+            })
+        request.app.state.history_store.record({
+            "request_id": request_id,
+            "method": "POST",
+            "target_host": target.hostname,
+            "status_code": status_code,
+            "latency_ms": result["latency_ms"],
+            "error": result.get("error"),
+            "created_at": created_at,
+            "proxy_id": None,
+            "proxy_mode": "direct",
+            "session_id": None,
+            "retry_after_seconds": retry_after_seconds,
+            "rate_limit_scope": rate_limit_scope,
+            "retry_count": 0,
+        }, rate_limit_events)
+
+        response_payload = None
+        if result.get("body_encoding") != "base64":
+            try:
+                response_payload = json.loads(result.get("body") or "")
+            except (TypeError, ValueError):
+                pass
+        code = response_payload.get("code") if isinstance(response_payload, dict) else None
+        try:
+            code_is_success = not isinstance(code, bool) and float(code) == 200
+        except (TypeError, ValueError, OverflowError):
+            code_is_success = False
+        is_success = (
+            isinstance(status_code, int)
+            and 200 <= status_code < 300
+            and result.get("error") is None
+            and isinstance(response_payload, dict)
+            and response_payload.get("status") == "OK"
+            and code_is_success
+        )
+
+        balance = None
+        data = response_payload.get("data") if isinstance(response_payload, dict) else None
+        if is_success and isinstance(data, list) and data and isinstance(data[0], dict):
+            value = data[0].get("main_balance")
+            if isinstance(value, str) and value.strip():
+                try:
+                    if math.isfinite(float(value)):
+                        balance = value.strip()
+                except (ValueError, OverflowError):
+                    pass
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    if math.isfinite(float(value)):
+                        balance = str(value)
+                except (ValueError, OverflowError):
+                    pass
+
+        return {
+            "status": "success" if is_success else ("error" if status_code is None or result.get("error") else "failure"),
+            "http_status": status_code,
+            "balance": balance,
+        }
+
     @app.get("/playground")
     async def playground():
         source = (STATIC_ROOT / "playground.html").read_text(encoding="utf-8")
@@ -396,6 +537,27 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         source = source.replace("__PROVIDER_OPTIONS__", options)
         source = source.replace("__LOCAL_AUTH_TOKEN__", LOCAL_AUTH_TOKEN)
         return HTMLResponse(source, headers={"Cache-Control": "no-store"})
+
+    @app.get("/bulk-login")
+    async def bulk_login_page():
+        configured = [
+            item["provider"] for item in store.list_providers()
+            if item["provider"] in PROVIDERS
+        ]
+        options = "".join(
+            f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>'
+            for name in configured
+        )
+        if not options:
+            options = '<option value="" disabled selected>No configured providers</option>'
+        source = (STATIC_ROOT / "bulk-login.html").read_text(encoding="utf-8")
+        source = source.replace("__LOCAL_AUTH_TOKEN__", LOCAL_AUTH_TOKEN)
+        source = source.replace("__PROVIDER_OPTIONS__", options)
+        return HTMLResponse(source, headers={"Cache-Control": "no-store"})
+
+    @app.get("/bulk-login.js")
+    async def bulk_login_js():
+        return FileResponse(STATIC_ROOT / "bulk-login.js", media_type="text/javascript")
 
     @app.get("/app.js")
     async def app_js():
