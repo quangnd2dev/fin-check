@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import httpx
 from proxy_agent.app import RequestLimiter, create_app
-from proxy_agent.config import MAX_API_REQUEST_BYTES, MAX_CONCURRENCY, PORT, STAGING_API_HOST
+from proxy_agent.config import MAX_API_REQUEST_BYTES, MAX_CONCURRENCY, PORT
 from proxy_agent.engine import RequestPayload, execute_request, validate_request_payload
 from proxy_agent.storage import SQLiteStore
 from proxy_agent.security import (
@@ -72,16 +72,16 @@ class AgentApiTests(unittest.TestCase):
         )
         self.app.state.request_limiter = RequestLimiter(MAX_CONCURRENCY)
         self.client = ASGISyncClient(self.app, f"http://127.0.0.1:{PORT}")
-        self.url = f"https://{canonical_hostname(STAGING_API_HOST)}/v1/check?token=private-query"
+        self.url = f"https://{canonical_hostname("provider.example.com")}/v1/check?token=private-query"
         self.target = ValidatedTarget(
             url=self.url,
-            hostname=canonical_hostname(STAGING_API_HOST),
+            hostname=canonical_hostname("provider.example.com"),
             scheme="https",
             port=443,
         )
         self.target_patch = patch("proxy_agent.app.validate_request_url", return_value=self.target)
         self.target_patch.start()
-        page = self.client.get("/")
+        page = self.client.get("/playground")
         self.assertEqual(page.status_code, 200)
         self.assertEqual(page.headers.get("cache-control"), "no-store")
         marker = 'name="local-auth-token" content="'
@@ -199,8 +199,8 @@ class RequestEngineTests(unittest.TestCase):
             ]
         return resolver
 
-    def test_target_allowlist_and_private_address_policy(self):
-        hostname = canonical_hostname(STAGING_API_HOST)
+    def test_private_address_policy(self):
+        hostname = canonical_hostname("provider.example.com")
         url = f"https://{hostname}/health"
         target = validate_request_url(url, resolver=self._resolver_for("8.8.8.8"))
         self.assertEqual(target.hostname, hostname)
@@ -214,23 +214,16 @@ class RequestEngineTests(unittest.TestCase):
         )
         self.assertEqual(target.hostname, hostname)
 
-    def test_other_hostname_is_rejected_before_resolution(self):
-        def unexpected_resolution(*args, **kwargs):
-            self.fail("non-allowlisted host should not be resolved")
-
-        with self.assertRaises(UnsafeDestination):
-            validate_request_url("https://other.example/path", resolver=unexpected_resolution)
-
     def test_user_cannot_override_host_or_origin(self):
         payload = RequestPayload(
-            url=f"https://{canonical_hostname(STAGING_API_HOST)}/",
+            url=f"https://{canonical_hostname("provider.example.com")}/",
             headers={"Host": "127.0.0.1"},
         )
         with self.assertRaises(ValueError):
             validate_request_payload(payload)
 
     def test_httpx_request_does_not_follow_redirects_or_override_headers(self):
-        hostname = canonical_hostname(STAGING_API_HOST)
+        hostname = canonical_hostname("provider.example.com")
         target_url = f"https://{hostname}/start"
         target = ValidatedTarget(target_url, hostname, "https", 443)
         captured = []
@@ -267,7 +260,7 @@ class RequestEngineTests(unittest.TestCase):
         self.assertEqual(captured[0].url.params["q"], "two words")
 
     def test_binary_response_is_base64_encoded(self):
-        hostname = canonical_hostname(STAGING_API_HOST)
+        hostname = canonical_hostname("provider.example.com")
         target_url = f"https://{hostname}/binary"
         target = ValidatedTarget(target_url, hostname, "https", 443)
 

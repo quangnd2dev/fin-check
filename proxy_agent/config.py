@@ -52,7 +52,6 @@ if not 1 <= PORT <= 65535:
     raise ValueError("PORT must be between 1 and 65535.")
 VERSION = "1.0.0"
 LOCAL_AUTH_TOKEN = secrets.token_urlsafe(32)
-STAGING_API_HOST = os.environ.get("STAGING_API_HOST", "staging.api-inovated.com").strip()
 ALLOWED_PRIVATE_TARGETS = frozenset(
     value.strip()
     for value in os.environ.get("ALLOWED_PRIVATE_TARGETS", "").split(",")

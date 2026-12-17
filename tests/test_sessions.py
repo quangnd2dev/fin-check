@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 from proxy_agent.app import RequestLimiter, create_app
-from proxy_agent.config import MAX_CONCURRENCY, PORT, STAGING_API_HOST
+from proxy_agent.config import MAX_CONCURRENCY, PORT
 from proxy_agent.credentials import CredentialStoreUnavailable
 from proxy_agent.security import ValidatedTarget, canonical_hostname
 from proxy_agent.storage import SQLiteStore
@@ -83,15 +83,15 @@ class SessionManagementTests(unittest.TestCase):
         )
         self.app.state.request_limiter = RequestLimiter(MAX_CONCURRENCY)
         self.client = ASGISyncClient(self.app, f"http://127.0.0.1:{PORT}")
-        page = self.client.get("/")
+        page = self.client.get("/playground")
         self.token = page.text.split('name="local-auth-token" content="', 1)[1].split('"', 1)[0]
         self.headers = {
             "X-Local-Auth-Token": self.token,
             "Origin": f"http://127.0.0.1:{PORT}",
         }
         self.target = ValidatedTarget(
-            url=f"https://{canonical_hostname(STAGING_API_HOST)}/v1/check",
-            hostname=canonical_hostname(STAGING_API_HOST),
+            url=f"https://{canonical_hostname("provider.example.com")}/v1/check",
+            hostname=canonical_hostname("provider.example.com"),
             scheme="https",
             port=443,
         )

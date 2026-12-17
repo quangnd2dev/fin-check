@@ -4,6 +4,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+PROVIDER_FIELDS = ("app_id", "aff_id", "version", "fg", "sign")
+
+
 class SQLiteStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -114,6 +117,19 @@ class SQLiteStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_configs (
+                    provider TEXT PRIMARY KEY,
+                    hostname TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(provider_configs)")}
+            for column in PROVIDER_FIELDS:
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE provider_configs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             existing_sessions = connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
             ).fetchone()
@@ -396,6 +412,29 @@ class SQLiteStore:
         with self._connection() as connection:
             cursor = connection.execute("DELETE FROM request_history")
             return cursor.rowcount
+
+    def save_provider(self, provider, hostname, updated_at, **fields):
+        values = [fields.get(name, "") for name in PROVIDER_FIELDS]
+        with self._connection() as connection:
+            connection.execute(
+                f"""
+                INSERT INTO provider_configs (provider, hostname, updated_at, {", ".join(PROVIDER_FIELDS)})
+                VALUES (?, ?, ?, {", ".join("?" * len(PROVIDER_FIELDS))})
+                ON CONFLICT(provider) DO UPDATE SET hostname = excluded.hostname, updated_at = excluded.updated_at,
+                    {", ".join(f"{name} = excluded.{name}" for name in PROVIDER_FIELDS)}
+                """,
+                (provider, hostname, updated_at, *values),
+            )
+
+    def get_provider(self, provider):
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM provider_configs WHERE provider = ?", (provider,)).fetchone()
+        return self._as_dict(row)
+
+    def list_providers(self):
+        with self._connection() as connection:
+            rows = connection.execute("SELECT * FROM provider_configs ORDER BY provider").fetchall()
+        return [dict(row) for row in rows]
 
     def create_proxy(self, proxy):
         with self._connection() as connection:

@@ -1,5 +1,4 @@
 const authToken = document.querySelector('meta[name="local-auth-token"]')?.content || '';
-const allowedHost = document.querySelector('meta[name="allowed-target-host"]')?.content || '';
 const requestForm = document.querySelector('#requestForm');
 const methodInput = document.querySelector('#method');
 const urlInput = document.querySelector('#url');
@@ -58,8 +57,6 @@ const removeCredentialsField = document.querySelector('#removeCredentialsField')
 const healthText = document.querySelector('#healthText');
 const healthDot = document.querySelector('#healthDot');
 
-urlInput.value = `https://${allowedHost}/`;
-document.querySelector('#allowedHostLabel').textContent = allowedHost;
 
 async function apiFetch(path, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -220,7 +217,8 @@ async function updateProxy(proxy, enabled) {
 async function testProxy(proxy) {
   proxyFeedback.textContent = `Checking ${proxy.name}…`;
   try {
-    const response = await apiFetch(`/api/proxies/${encodeURIComponent(proxy.id)}/health-check`, { method: 'POST' });
+    const provider = document.querySelector('#healthProvider').value;
+    const response = await apiFetch(`/api/proxies/${encodeURIComponent(proxy.id)}/health-check?provider=${encodeURIComponent(provider)}`, { method: 'POST' });
     const result = await readApiResult(response, 'Health check failed.');
     proxyFeedback.textContent = `${proxy.name}: ${displayProxyHealth({
       health_status: result.status,

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 import httpx
 from proxy_agent.app import RequestLimiter, create_app
-from proxy_agent.config import MAX_CONCURRENCY, PORT, STAGING_API_HOST
+from proxy_agent.config import MAX_CONCURRENCY, PORT
 from proxy_agent.credentials import (
     CredentialStoreUnavailable,
     OSKeyringCredentialStore,
@@ -96,15 +97,16 @@ class ProxyManagementTests(unittest.TestCase):
         )
         self.app.state.request_limiter = RequestLimiter(MAX_CONCURRENCY)
         self.client = ASGISyncClient(self.app, f"http://127.0.0.1:{PORT}")
-        page = self.client.get("/")
+        self.store.save_provider("rikvip", "provider.example.com", "2025-01-01T00:00:00+00:00")
+        page = self.client.get("/playground")
         self.token = page.text.split('name="local-auth-token" content="', 1)[1].split('"', 1)[0]
         self.headers = {
             "X-Local-Auth-Token": self.token,
             "Origin": f"http://127.0.0.1:{PORT}",
         }
         self.target = ValidatedTarget(
-            url=f"https://{canonical_hostname(STAGING_API_HOST)}/",
-            hostname=canonical_hostname(STAGING_API_HOST),
+            url=f"https://{canonical_hostname("provider.example.com")}/",
+            hostname=canonical_hostname("provider.example.com"),
             scheme="https",
             port=443,
         )
@@ -243,7 +245,7 @@ class ProxyManagementTests(unittest.TestCase):
     def test_health_check_records_latency_status_and_error(self):
         created = self._create_proxy()
         proxy_id = created.headers["location"].split("proxy_result=created&proxy_id=", 1)[1]
-        healthy = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        healthy = self.client.post(f"/api/proxies/{proxy_id}/health-check?provider=rikvip", headers=self.headers)
         self.assertEqual(healthy.status_code, 200)
         self.assertEqual(healthy.json()["status"], "healthy")
         self.assertEqual(self.executor.calls[-1][0].method, "HEAD")
@@ -252,7 +254,7 @@ class ProxyManagementTests(unittest.TestCase):
             "status_code": None, "latency_ms": 20, "headers": {}, "body": "",
             "body_encoding": "utf-8", "error": "ConnectError",
         })
-        failed = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        failed = self.client.post(f"/api/proxies/{proxy_id}/health-check?provider=rikvip", headers=self.headers)
         self.assertEqual(failed.json()["status"], "unavailable")
         checks = self.client.get(f"/api/proxies/{proxy_id}/health-checks", headers=self.headers).json()["items"]
         self.assertEqual(len(checks), 2)
@@ -266,8 +268,8 @@ class ProxyManagementTests(unittest.TestCase):
             {"status_code": 200, "latency_ms": 2500, "headers": {}, "body": "", "body_encoding": "utf-8", "error": None},
             {"status_code": 407, "latency_ms": 25, "headers": {}, "body": "", "body_encoding": "utf-8", "error": None},
         ])
-        slow = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
-        auth = self.client.post(f"/api/proxies/{proxy_id}/health-check", headers=self.headers)
+        slow = self.client.post(f"/api/proxies/{proxy_id}/health-check?provider=rikvip", headers=self.headers)
+        auth = self.client.post(f"/api/proxies/{proxy_id}/health-check?provider=rikvip", headers=self.headers)
         self.assertEqual(slow.json()["status"], "degraded")
         self.assertEqual(auth.json()["status"], "unavailable")
         self.assertEqual(auth.json()["error"], "proxy_auth_required")
@@ -343,3 +345,63 @@ class ProxyEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProviderConfigTests(unittest.TestCase):
+    setUp = ProxyManagementTests.setUp
+    tearDown = ProxyManagementTests.tearDown
+
+    def _form(self, **overrides):
+        data = {"auth_token": self.token, "provider": "rikvip", "hostname": "Api.Example.com", "fg": "fg-secret", "sign": "sign-secret",
+                "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"}
+        return {**data, **overrides}
+
+    def test_default_page_is_provider_list_and_playground_moved(self):
+        page = self.client.get("/").text
+        self.assertIn("Add provider", page)
+        self.assertIn('"app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"', page)
+        self.assertIn("Request playground", self.client.get("/playground").text)
+
+    def test_save_provider_stores_and_shows_fg_sign(self):
+        origin = {"Origin": f"http://127.0.0.1:{PORT}"}
+        saved = self.client.post("/api/providers", data=self._form(), headers=origin, follow_redirects=False)
+        self.assertEqual(saved.status_code, 303)
+        self.assertEqual(self.vault.values, {})
+        page = self.client.get("/").text
+        self.assertIn("<details", page)
+        self.assertIn("<dd>api.example.com</dd>", page)
+        self.assertEqual(self.store.get_provider("rikvip")["aff_id"], "RIKVIP")
+        self.assertIn("<dd>fg-secret</dd>", page)
+        self.assertIn("<dd>sign-secret</dd>", page)
+
+    def test_save_provider_rejects_bad_input(self):
+        origin = {"Origin": f"http://127.0.0.1:{PORT}"}
+        for bad in ({"provider": "other"}, {"hostname": "https://x.com/path"}, {"fg": ""}, {"version": " "}, {"auth_token": "nope"}):
+            response = self.client.post("/api/providers", data=self._form(**bad), headers=origin)
+            self.assertIn(response.status_code, {400, 401}, bad)
+        self.assertEqual(self.vault.values, {})
+
+    def test_health_check_requires_provider_hostname(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute("DELETE FROM provider_configs")
+            db.commit()
+        headers = {"X-Local-Auth-Token": self.token, "Origin": f"http://127.0.0.1:{PORT}"}
+        self.vault.set_credentials("x", "u", "p")
+        proxy_id = "p1"
+        self.store.create_proxy({"id": proxy_id, "name": "n", "protocol": "http", "host": "h.example.com", "port": 80,
+                                 "created_at": "t", "updated_at": "t"})
+        response = self.client.post(f"/api/proxies/{proxy_id}/health-check?provider=rikvip", headers=headers)
+        self.assertEqual(response.status_code, 409)
+
+    def test_multiple_providers_are_stored_independently(self):
+        origin = {"Origin": f"http://127.0.0.1:{PORT}"}
+        with patch.dict("proxy_agent.app.PROVIDERS", {"other": {"app_id": "o.app", "aff_id": "OTHER", "version": "1.0"}}):
+            self.assertIn("Not configured", self.client.get("/").text)
+            form = self._form(provider="other", hostname="other.example.com", fg="fg2", sign="sign2",
+                              app_id="o.app", aff_id="OTHER", version="1.0")
+            self.client.post("/api/providers", data=form, headers=origin)
+            self.client.post("/api/providers", data=self._form(), headers=origin)
+        self.assertEqual({p["provider"]: p["fg"] for p in self.store.list_providers()}, {"other": "fg2", "rikvip": "fg-secret"})
+        self.assertEqual({p["provider"]: p["hostname"] for p in self.store.list_providers()},
+                         {"other": "other.example.com", "rikvip": "api.example.com"})
+        self.assertIn("other.example.com", self.client.get("/playground").text)

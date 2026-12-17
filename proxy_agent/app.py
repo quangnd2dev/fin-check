@@ -1,6 +1,7 @@
 import asyncio
 import hmac
 import html
+import json
 import math
 import random
 import re
@@ -22,7 +23,6 @@ from .config import (
     MAX_CONCURRENCY,
     PORT,
     ROOT,
-    STAGING_API_HOST,
     VERSION,
 )
 from .credentials import (
@@ -39,9 +39,13 @@ from .security import (
     is_allowed_local_origin,
     validate_request_url,
 )
-from .storage import SQLiteStore
+from .storage import PROVIDER_FIELDS, SQLiteStore  # ponytail: one field set for all providers; per-provider fields if one differs
 
 STATIC_ROOT = ROOT / "static"
+# Registry of supported providers -> form defaults. Add a provider by adding an entry.
+PROVIDERS = {
+    "rikvip": {"app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"},
+}
 PROXY_EDIT_FORM_PATH = re.compile(r"^/api/proxies/[^/]+/edit$")
 HEALTH_CHECK_TIMEOUT = 10
 DEGRADED_LATENCY_MS = 2000
@@ -287,7 +291,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 request.method == "POST"
                 and content_type == "application/x-www-form-urlencoded"
                 and (
-                    request.url.path == "/api/proxies"
+                    request.url.path in {"/api/proxies", "/api/providers"}
                     or PROXY_EDIT_FORM_PATH.fullmatch(request.url.path) is not None
                 )
             )
@@ -297,7 +301,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
-        if is_api or request.url.path in {"/", "/index.html"}:
+        if is_api or request.url.path in {"/", "/index.html", "/playground"}:
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -325,10 +329,72 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
     @app.get("/")
     @app.get("/index.html")
-    async def index():
+    async def index(saved: str = ""):
+        configured = {item["provider"]: item for item in store.list_providers()}
+        data, items = {}, []
+        for name, defaults in PROVIDERS.items():
+            saved_config = configured.get(name) or {}
+            data[name] = {"hostname": saved_config.get("hostname", ""), **{
+                field: saved_config.get(field) or defaults.get(field, "") for field in PROVIDER_FIELDS
+            }}
+            esc = lambda value: html.escape(str(value), quote=True)
+            if saved_config:
+                rows = "".join(
+                    f"<dt>{label}</dt><dd>{esc(value)}</dd>"
+                    for label, value in (
+                        ("Hostname", saved_config["hostname"]),
+                        *((field, data[name][field]) for field in PROVIDER_FIELDS),
+                        ("Updated", saved_config["updated_at"]),
+                    )
+                )
+                items.append(
+                    f'<details class="provider-item"><summary><strong>{esc(name)}</strong>'
+                    f'<span class="count-badge">{esc(saved_config["hostname"])}</span></summary>'
+                    f'<dl>{rows}</dl><button class="button button-quiet" type="button" data-open="{esc(name)}">Edit</button></details>'
+                )
+            else:
+                items.append(
+                    f'<div class="provider-item"><div class="provider-row"><strong>{esc(name)}</strong>'
+                    f'<span class="count-badge">Not configured</span>'
+                    f'<button class="button button-quiet" type="button" data-open="{esc(name)}">Configure</button></div></div>'
+                )
         source = (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+        replacements = {
+            "__LOCAL_AUTH_TOKEN__": LOCAL_AUTH_TOKEN,
+            "__FLASH__": "Saved." if saved == "1" else "",
+            "__ITEMS__": "".join(items),
+            "__OPTIONS__": "".join(f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>' for name in PROVIDERS),
+            "__DATA__": json.dumps(data).replace("<", "\\u003c"),
+        }
+        for key, value in replacements.items():
+            source = source.replace(key, value)
+        return HTMLResponse(source, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/providers")
+    async def provider_save(request: Request):
+        form = await read_proxy_form(request)
+        provider = form.get("provider", "")
+        if provider not in PROVIDERS:
+            raise HTTPException(status_code=400, detail="Unknown provider.")
+        try:
+            hostname = canonical_hostname(form.get("hostname", ""))
+        except UnsafeDestination as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        extras = {name: form.get(name, "").strip() for name in PROVIDER_FIELDS}
+        if not all(extras.values()) or any(len(value) > 4096 for value in extras.values()):
+            raise HTTPException(status_code=400, detail="All fields are required (max 4096 characters).")
+        store.save_provider(provider, hostname, _now(), **extras)
+        return RedirectResponse("/?saved=1", status_code=303)
+
+    @app.get("/playground")
+    async def playground():
+        source = (STATIC_ROOT / "playground.html").read_text(encoding="utf-8")
+        options = "".join(
+            f'<option value="{html.escape(item["provider"], quote=True)}">{html.escape(item["provider"])} ({html.escape(item["hostname"])})</option>'
+            for item in store.list_providers()
+        )
+        source = source.replace("__PROVIDER_OPTIONS__", options)
         source = source.replace("__LOCAL_AUTH_TOKEN__", LOCAL_AUTH_TOKEN)
-        source = source.replace("__ALLOWED_TARGET_HOST__", html.escape(canonical_hostname(STAGING_API_HOST), quote=True))
         return HTMLResponse(source, headers={"Cache-Control": "no-store"})
 
     @app.get("/app.js")
@@ -381,7 +447,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 except CredentialStoreUnavailable:
                     pass
             raise HTTPException(status_code=503, detail="Could not save proxy configuration.") from error
-        return RedirectResponse(f"/?proxy_result=created&proxy_id={proxy_id}", status_code=303)
+        return RedirectResponse(f"/playground?proxy_result=created&proxy_id={proxy_id}", status_code=303)
 
     @app.put("/api/proxies/{proxy_id}")
     async def proxy_update(proxy_id: str, payload: ProxyConfig):
@@ -444,10 +510,10 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 credential_store.delete_credentials(existing["credential_ref"])
             except CredentialStoreUnavailable:
                 return RedirectResponse(
-                    f"/?proxy_result=credential_cleanup_failed&proxy_id={proxy_id}",
+                    f"/playground?proxy_result=credential_cleanup_failed&proxy_id={proxy_id}",
                     status_code=303,
                 )
-        return RedirectResponse(f"/?proxy_result=updated&proxy_id={proxy_id}", status_code=303)
+        return RedirectResponse(f"/playground?proxy_result=updated&proxy_id={proxy_id}", status_code=303)
 
     @app.delete("/api/proxies/{proxy_id}")
     async def proxy_delete(proxy_id: str):
@@ -468,14 +534,17 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         return {"deleted": deleted}
 
     @app.post("/api/proxies/{proxy_id}/health-check")
-    async def proxy_health_check(proxy_id: str, request: Request):
+    async def proxy_health_check(proxy_id: str, request: Request, provider: str = ""):
         proxy = store.get_proxy_for_use(proxy_id)
         if proxy is None:
             raise HTTPException(status_code=404, detail="Proxy not found.")
         if not proxy["enabled"]:
             raise HTTPException(status_code=409, detail="Disabled proxies cannot be health-checked.")
+        provider_config = store.get_provider(provider)
+        if provider_config is None:
+            raise HTTPException(status_code=409, detail="Choose a configured provider before running health checks.")
         try:
-            target = validate_request_url(f"https://{canonical_hostname(STAGING_API_HOST)}/")
+            target = validate_request_url(f"https://{provider_config['hostname']}/")
         except UnsafeDestination as error:
             raise HTTPException(status_code=403, detail="Configured health-check target is not permitted.") from error
 

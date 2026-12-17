@@ -18,7 +18,7 @@ No Node.js runtime is required.
    [ -e .env ] || cp .env.example .env
    ```
 
-   `STAGING_API_HOST` is the only target hostname accepted by the request engine and health checker. The browser UI fills this host automatically. Only default HTTP/HTTPS ports are accepted. DNS must resolve to public addresses unless that exact hostname is included in `ALLOWED_PRIVATE_TARGETS` for an explicitly authorized internal test.
+   Any hostname is accepted as a request target. Only default HTTP/HTTPS ports are accepted. DNS must resolve to public addresses unless that exact hostname is included in `ALLOWED_PRIVATE_TARGETS` for an explicitly authorized internal test.
 
    Legacy `FIXED_PROXY_URL` configuration is no longer read. Recreate any proxy configured there in Proxy Manager; managed credentials use the OS credential store. The agent ignores system proxy environment variables.
 
@@ -38,7 +38,7 @@ The agent binds only to `127.0.0.1`. Set `PORT` in `.env` if the default is occu
 
 ## Proxy Manager
 
-Create, edit, enable/disable, test, and delete HTTP, HTTPS, and SOCKS5 proxies. Health checks send a HEAD request to `/` on the configured authorized staging host; redirects are not followed. Any upstream HTTP response except proxy-authentication failure (407) indicates connectivity. Latency above 2 seconds is `degraded`; connection errors, timeouts, and 407 are `unavailable`.
+Create, edit, enable/disable, test, and delete HTTP, HTTPS, and SOCKS5 proxies. Health checks send a HEAD request to `/` on the hostname saved on the Provider config page (`/`); redirects are not followed. Any upstream HTTP response except proxy-authentication failure (407) indicates connectivity. Latency above 2 seconds is `degraded`; connection errors, timeouts, and 407 are `unavailable`.
 
 Proxy credentials are accepted through a native same-origin form. Frontend JavaScript does not read or echo credential fields. The local agent stores managed credentials only in a supported OS credential store and fails closed if one is unavailable; SQLite keeps only a credential reference. The proxy list and health history never return credentials.
 
@@ -52,7 +52,7 @@ Create direct, fixed-proxy, sticky, and controlled-rotation sessions. Fixed sess
 
 The UI supports GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS; scalar query parameters, custom headers, JSON/form/text bodies, and a 1–60 second timeout. Responses are capped at 2 MiB. Redirects are returned but never followed. `Host` is derived from the URL and `Origin` is not added; custom `Host` and `Origin` headers are rejected.
 
-The request URL hostname must match `STAGING_API_HOST`. Do not use this local agent as an unrestricted proxy. Configure only authorized test targets. The rate-limit monitor summarizes upstream attempt frequency, latency, error rate, HTTP 403/429 counts, known rate-limit scope, and parsed `Retry-After` values over a selected window. It stores only recognized scope labels (`ip`, `api_key`, `account`, `global`), never raw response headers. 429 retries are opt-in, limited to GET/HEAD/OPTIONS, capped at three retries and 30 seconds per wait, and use `Retry-After` or exponential backoff with jitter. Retries stay on the same route; a 429 never rotates proxies.
+Do not use this local agent as an unrestricted proxy. Configure only authorized test targets. The rate-limit monitor summarizes upstream attempt frequency, latency, error rate, HTTP 403/429 counts, known rate-limit scope, and parsed `Retry-After` values over a selected window. It stores only recognized scope labels (`ip`, `api_key`, `account`, `global`), never raw response headers. 429 retries are opt-in, limited to GET/HEAD/OPTIONS, capped at three retries and 30 seconds per wait, and use `Retry-After` or exponential backoff with jitter. Retries stay on the same route; a 429 never rotates proxies.
 
 The local page receives a per-process authentication token and is served with `Cache-Control: no-store`. API calls require that token and a valid loopback `Host`; state-changing requests require a matching loopback `Origin`. Managed proxy credentials are not returned by any API response or persisted in browser storage.
 

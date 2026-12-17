@@ -3,374 +3,81 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f5f6f8">
-    <meta name="local-auth-token" content="__LOCAL_AUTH_TOKEN__">
-    <meta name="allowed-target-host" content="__ALLOWED_TARGET_HOST__">
-    <title>Proxy Testing Agent</title>
+    <title>Providers</title>
     <link rel="stylesheet" href="styles.css">
-    <script src="app.js" defer></script>
   </head>
   <body>
     <main class="page-shell">
       <header class="topbar">
-        <a class="brand" href="/" aria-label="Proxy Testing Agent">
-          <span class="brand-mark" aria-hidden="true">P</span>
-          <span>proxy<span class="brand-light"> test agent</span></span>
-        </a>
-        <span class="local-badge"><span id="healthDot" class="status-dot"></span><span id="healthText">AGENT STARTING</span></span>
+        <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">P</span><span>provider<span class="brand-light"> config</span></span></a>
+        <a class="brand" href="/playground">Request playground</a>
       </header>
-
-      <section class="intro" aria-labelledby="page-title">
-        <p class="eyebrow">LOCAL AGENT <span>/</span> REQUEST TESTING</p>
-        <h1 id="page-title">Request playground</h1>
-        <p class="intro-copy">Send an authorized HTTP request directly, through a managed proxy, or within a pinned session. Request and response contents are not saved in history.</p>
-        <div class="privacy-note">
-          <span class="privacy-icon" aria-hidden="true">i</span>
-          <p><strong>Destination restricted.</strong> Requests and health checks are limited to the configured test host. Redirects are not followed. Use only targets you are authorized to test.</p>
-        </div>
-      </section>
-
-      <section class="results-section proxy-section" aria-labelledby="proxy-heading">
+      <section class="intro">
         <div class="results-heading">
           <div>
-            <p class="step-label">LOCAL CONFIGURATION</p>
-            <h2 id="proxy-heading">Proxy manager</h2>
+            <p class="eyebrow">LOCAL AGENT <span>/</span> PROVIDERS</p>
+            <h1>Providers</h1>
           </div>
-          <span id="proxyCount" class="count-badge">0</span>
+          <button class="button button-primary" type="button" data-open="">+ Add provider</button>
         </div>
-        <div class="proxy-grid">
-          <form id="proxyForm" class="proxy-form" method="post" action="/api/proxies" autocomplete="off">
-            <input type="hidden" name="auth_token" value="__LOCAL_AUTH_TOKEN__">
-            <input type="hidden" name="proxy_id" value="">
-            <p id="proxyFormTitle" class="step-label">ADD PROXY</p>
-            <div class="proxy-form-grid">
-              <label class="config-field">Name
-                <input name="name" type="text" maxlength="100" required>
-              </label>
-              <label class="config-field">Protocol
-                <select name="protocol" required>
-                  <option value="http">HTTP</option>
-                  <option value="https">HTTPS</option>
-                  <option value="socks5">SOCKS5</option>
-                </select>
-              </label>
-              <label class="config-field proxy-host-field">Proxy host
-                <input name="host" type="text" maxlength="253" required spellcheck="false" placeholder="proxy.example.com">
-              </label>
-              <label class="config-field">Port
-                <input name="port" type="number" min="1" max="65535" required>
-              </label>
-              <label class="config-field">Username <span class="optional-label">optional</span>
-                <input name="username" type="text" maxlength="1024" autocomplete="off">
-              </label>
-              <label class="config-field">Password <span class="optional-label">optional</span>
-                <input name="password" type="password" maxlength="4096" autocomplete="new-password">
-              </label>
-            </div>
-            <div class="proxy-form-options">
-              <label class="check-field"><input name="enabled" type="checkbox" value="1" checked> Enabled</label>
-              <label id="removeCredentialsField" class="check-field" hidden><input name="remove_credentials" type="checkbox" value="1"> Remove saved credentials</label>
-            </div>
-            <div class="proxy-form-actions">
-              <button id="saveProxyButton" class="button button-primary" type="submit">Save proxy</button>
-              <button id="cancelProxyEditButton" class="button button-quiet" type="button" hidden>Cancel edit</button>
-            </div>
-            <p id="proxyFormNote" class="table-footnote">Credentials are submitted by the browser's native form and stored only in the OS credential store. JavaScript never reads these fields.</p>
-            <p id="proxyFeedback" class="feedback" role="status" aria-live="polite"></p>
-          </form>
-
-          <div class="proxy-list">
-            <div class="proxy-list-heading">
-              <strong>Configured proxies</strong>
-              <button id="refreshProxiesButton" class="button button-quiet" type="button">Refresh</button>
-            </div>
-            <div class="table-frame">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Proxy</th>
-                    <th scope="col">Endpoint</th>
-                    <th scope="col">Credentials</th>
-                    <th scope="col">Health</th>
-                    <th scope="col">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="proxyRows"></tbody>
-              </table>
-              <div id="proxyEmpty" class="empty-state">
-                <strong>No managed proxies</strong>
-                <span>Add an HTTP, HTTPS, or SOCKS5 proxy to begin.</span>
-              </div>
-            </div>
-            <p class="table-footnote">Health checks send HEAD to the configured staging host. A response over 2 seconds is marked degraded.</p>
-          </div>
-        </div>
+        <p class="intro-copy">__FLASH__</p>
       </section>
+      <section class="provider-list">__ITEMS__</section>
 
-      <section class="results-section" aria-labelledby="session-heading">
-        <div class="results-heading">
-          <div>
-            <p class="step-label">TEST SESSION</p>
-            <h2 id="session-heading">Sessions</h2>
-          </div>
-          <span id="sessionCount" class="count-badge">0</span>
-        </div>
-        <div class="proxy-grid">
-          <form id="sessionForm" class="proxy-form">
-            <p class="step-label">CREATE SESSION</p>
-            <div class="proxy-form-grid">
-              <label class="config-field">Name
-                <input id="sessionName" type="text" maxlength="100" value="Test session" required>
-              </label>
-              <label class="config-field">Mode
-                <select id="sessionMode" required>
-                  <option value="direct">Direct</option>
-                  <option value="fixed">Fixed proxy</option>
-                  <option value="sticky">Sticky</option>
-                  <option value="rotation">Controlled rotation</option>
-                </select>
-              </label>
-              <label id="sessionProxyField" class="config-field session-proxy-field">
-                <span id="sessionProxyLabel">Proxy</span>
-                <select id="sessionProxySelect">
-                  <option value="">Auto-select healthy proxy</option>
-                </select>
-              </label>
-            </div>
-            <p id="sessionModeHelp" class="table-footnote">Fixed pins the selected proxy. Sticky pins your selection, or chooses the lowest-latency healthy enabled proxy once.</p>
-            <div class="proxy-form-actions">
-              <button id="createSessionButton" class="button button-primary" type="submit">Create session</button>
-            </div>
-            <p id="sessionFeedback" class="feedback" role="status" aria-live="polite"></p>
-          </form>
-          <div class="proxy-list">
-            <div class="proxy-list-heading">
-              <strong>Session history</strong>
-              <button id="refreshSessionsButton" class="button button-quiet" type="button">Refresh</button>
-            </div>
-            <div class="table-frame">
-              <table>
-                <thead>
-                  <tr>
-                    <th scope="col">Session</th>
-                    <th scope="col">Mode</th>
-                    <th scope="col">Pinned proxy</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Started</th>
-                    <th scope="col">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="sessionRows"></tbody>
-              </table>
-              <div id="sessionEmpty" class="empty-state">
-                <strong>No sessions</strong>
-                <span>Create a session to keep its connection route pinned.</span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section class="input-card" aria-labelledby="request-heading">
-        <div class="section-heading">
-          <div>
-            <p class="step-label">REQUEST</p>
-            <h2 id="request-heading">Build a request</h2>
-          </div>
-          <span class="format-hint">ALLOWED HOST: <span id="allowedHostLabel"></span></span>
-        </div>
-
-        <form id="requestForm">
-          <div class="request-line">
-            <label class="config-field method-field">Method
-              <select id="method">
-                <option>GET</option>
-                <option>POST</option>
-                <option>PUT</option>
-                <option>PATCH</option>
-                <option>DELETE</option>
-                <option>HEAD</option>
-                <option>OPTIONS</option>
-              </select>
+      <dialog id="providerDialog" class="provider-dialog">
+        <form method="post" action="/api/providers" autocomplete="off">
+          <input type="hidden" name="auth_token" value="__LOCAL_AUTH_TOKEN__">
+          <h2>Provider</h2>
+          <div class="provider-grid">
+            <label class="config-field">Provider
+              <select name="provider" required>__OPTIONS__</select>
             </label>
-            <label class="config-field url-field">URL
-              <input id="url" type="url" required autocomplete="url" spellcheck="false">
+            <label class="config-field">Hostname
+              <input name="hostname" type="text" maxlength="253" required spellcheck="false" placeholder="example.com">
+            </label>
+            <label class="config-field">app_id
+              <input name="app_id" type="text" maxlength="100" required spellcheck="false">
+            </label>
+            <label class="config-field">aff_id
+              <input name="aff_id" type="text" maxlength="100" required spellcheck="false">
+            </label>
+            <label class="config-field">version
+              <input name="version" type="text" maxlength="100" required spellcheck="false">
+            </label>
+            <label class="config-field">fg
+              <input name="fg" type="text" maxlength="4096" required spellcheck="false">
+            </label>
+            <label class="config-field">sign
+              <input name="sign" type="text" maxlength="4096" required spellcheck="false">
             </label>
           </div>
-
-          <div class="connection-controls">
-            <label class="config-field">Connection
-              <select id="proxySelect">
-                <option value="direct">Direct</option>
-              </select>
-            </label>
-            <label class="config-field">Session
-              <select id="sessionSelect">
-                <option value="">One-off request</option>
-              </select>
-            </label>
-          </div>
-          <p id="sessionSelectionNote" class="table-footnote">Select a session to keep its pinned connection for each request.</p>
-
-          <div class="editor-grid">
-            <label class="config-field">Query parameters · JSON object
-              <textarea id="paramsInput" rows="5" spellcheck="false">{}</textarea>
-            </label>
-            <label class="config-field">Headers · JSON object
-              <textarea id="headersInput" rows="5" spellcheck="false">{}</textarea>
-            </label>
-          </div>
-
-          <div class="editor-grid body-grid">
-            <label class="config-field">Body type
-              <select id="bodyType">
-                <option value="json">JSON</option>
-                <option value="form">Form fields</option>
-                <option value="text">Raw text</option>
-              </select>
-            </label>
-            <label class="config-field body-field">Request body
-              <textarea id="bodyInput" rows="7" spellcheck="false" placeholder='{"example": true}'></textarea>
-            </label>
-          </div>
-
-          <div class="request-footer">
-            <label class="config-field timeout-field">Timeout · seconds
-              <input id="timeoutInput" type="number" min="1" max="60" value="30">
-            </label>
-            <label class="config-field retry-field">429 retries
-              <select id="maxRetries">
-                <option value="0">Off</option>
-                <option value="1">1 retry</option>
-                <option value="2">2 retries</option>
-                <option value="3">3 retries</option>
-              </select>
-            </label>
-            <div class="action-row">
-              <button id="sendButton" class="button button-primary" type="submit">Send request <span aria-hidden="true">→</span></button>
-              <span id="requestFeedback" class="feedback" role="status" aria-live="polite"></span>
-            </div>
-          </div>
-          <p class="table-footnote">Optional 429 retries are limited to GET, HEAD, and OPTIONS; they honor Retry-After or use exponential backoff with jitter, capped at 30 seconds. Retries are off by default and never change proxies.</p>
+          <p class="dialog-actions">
+            <button class="button button-quiet" type="button" data-close>Cancel</button>
+            <button class="button button-primary" type="submit">Save</button>
+          </p>
         </form>
-      </section>
-
-      <section class="results-section" aria-labelledby="response-heading">
-        <div class="results-heading">
-          <div>
-            <p class="step-label">RESPONSE</p>
-            <h2 id="response-heading">Response inspector</h2>
-          </div>
-          <span id="responseMeta" class="results-caption">No request sent</span>
-        </div>
-        <div class="response-grid">
-          <section class="response-panel" aria-labelledby="response-headers-heading">
-            <h3 id="response-headers-heading">Headers</h3>
-            <pre id="responseHeaders">{}</pre>
-          </section>
-          <section class="response-panel" aria-labelledby="response-body-heading">
-            <h3 id="response-body-heading">Body</h3>
-            <pre id="responseBody">Response body appears here.</pre>
-          </section>
-        </div>
-      </section>
-
-      <section class="results-section" aria-labelledby="rate-limit-heading">
-        <div class="results-heading">
-          <div>
-            <p class="step-label">RATE-LIMIT MONITOR</p>
-            <h2 id="rate-limit-heading">Traffic and limit signals</h2>
-          </div>
-          <div class="results-actions">
-            <label class="config-field rate-window-field">Window
-              <select id="rateLimitWindow">
-                <option value="3600">Last hour</option>
-                <option value="86400">Last 24 hours</option>
-                <option value="604800">Last 7 days</option>
-              </select>
-            </label>
-            <button id="refreshRateLimitsButton" class="button button-quiet" type="button">Refresh</button>
-          </div>
-        </div>
-        <p class="table-footnote rate-limit-note">Retries are opt-in and bounded; HTTP 429 never triggers automatic proxy rotation. Rotation requires an explicit action on a controlled-rotation session.</p>
-        <div class="rate-limit-stats">
-          <article><span>Requests</span><strong id="rateRequests">0</strong></article>
-          <article><span>HTTP 429</span><strong id="rate429">0</strong></article>
-          <article><span>HTTP 403</span><strong id="rate403">0</strong></article>
-          <article><span>Error rate</span><strong id="rateErrorRate">0%</strong></article>
-          <article><span>Attempts/min</span><strong id="rateFrequency">0/min</strong></article>
-          <article><span>Retries</span><strong id="rateRetries">0</strong></article>
-          <article><span>Average latency</span><strong id="rateLatency">—</strong></article>
-          <article><span>Latest Retry-After</span><strong id="rateRetryAfter">—</strong></article>
-        </div>
-        <div class="table-frame">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Request ID</th>
-                <th scope="col">Attempt</th>
-                <th scope="col">Status</th>
-                <th scope="col">Target host</th>
-                <th scope="col">Proxy</th>
-                <th scope="col">Session</th>
-                <th scope="col">Known scope</th>
-                <th scope="col">Retry-After</th>
-                <th scope="col">Latency</th>
-                <th scope="col">Created</th>
-              </tr>
-            </thead>
-            <tbody id="rateLimitRows"></tbody>
-          </table>
-          <div id="rateLimitEmpty" class="empty-state">
-            <strong>No 403 or 429 responses</strong>
-            <span>Rate-limit and forbidden responses in the selected window appear here.</span>
-          </div>
-        </div>
-        <p id="rateLimitFeedback" class="table-footnote" role="status" aria-live="polite">Monitoring local request history only.</p>
-      </section>
-
-      <section class="results-section" aria-labelledby="history-heading">
-        <div class="results-heading">
-          <div>
-            <p class="step-label">LOCAL SQLITE</p>
-            <h2 id="history-heading">Request history <span id="historyCount" class="count-badge">0</span></h2>
-          </div>
-          <div class="results-actions">
-            <button id="refreshHistoryButton" class="button button-quiet" type="button">Refresh</button>
-            <button id="clearHistoryButton" class="button button-quiet" type="button">Clear history</button>
-          </div>
-        </div>
-        <div class="table-frame">
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Request ID</th>
-                <th scope="col">Method</th>
-                <th scope="col">Target host</th>
-                <th scope="col">Proxy</th>
-                <th scope="col">Session</th>
-                <th scope="col">HTTP status</th>
-                <th scope="col">Latency</th>
-                <th scope="col">Created</th>
-                <th scope="col">Error</th>
-              </tr>
-            </thead>
-            <tbody id="historyRows"></tbody>
-          </table>
-          <div id="historyEmpty" class="empty-state">
-            <span class="empty-icon" aria-hidden="true">⌁</span>
-            <strong>No request history</strong>
-            <span>Completed requests will appear here.</span>
-          </div>
-        </div>
-        <p id="historyFeedback" class="table-footnote" role="status" aria-live="polite">History stores request metadata only.</p>
-        <pre id="historyDetail" class="history-detail" hidden></pre>
-      </section>
-
-      <footer class="page-footer">
-        <span>PROXY TESTING AGENT</span>
-        <span>LOCAL ONLY · AUTHORIZED TARGETS</span>
-      </footer>
+      </dialog>
     </main>
+    <script id="providerData" type="application/json">__DATA__</script>
+    <script>
+      const data = JSON.parse(document.querySelector('#providerData').textContent);
+      const dialog = document.querySelector('#providerDialog');
+      const form = dialog.querySelector('form');
+      function fill() {
+        const p = data[form.provider.value];
+        for (const key of ['hostname', 'app_id', 'aff_id', 'version', 'fg', 'sign']) form[key].value = p[key];
+      }
+      form.provider.addEventListener('change', fill);
+      dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
+      document.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-open]');
+        if (!button) return;
+        const names = Object.keys(data);
+        // "Add" (empty value) picks the first provider that is not configured yet.
+        form.provider.value = button.dataset.open || names.find((name) => !data[name].hostname) || names[0];
+        fill();
+        dialog.showModal();
+      });
+    </script>
   </body>
 </html>
