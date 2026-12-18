@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import httpx
 from proxy_agent.app import RequestLimiter, create_app
-from proxy_agent.config import MAX_CONCURRENCY, PORT, STAGING_API_HOST
+from proxy_agent.config import MAX_CONCURRENCY, PORT
 from proxy_agent.credentials import CredentialStoreUnavailable
 from proxy_agent.security import ValidatedTarget, canonical_hostname
 from proxy_agent.storage import SQLiteStore
@@ -83,15 +83,15 @@ class SessionManagementTests(unittest.TestCase):
         )
         self.app.state.request_limiter = RequestLimiter(MAX_CONCURRENCY)
         self.client = ASGISyncClient(self.app, f"http://127.0.0.1:{PORT}")
-        page = self.client.get("/")
+        page = self.client.get("/playground")
         self.token = page.text.split('name="local-auth-token" content="', 1)[1].split('"', 1)[0]
         self.headers = {
             "X-Local-Auth-Token": self.token,
             "Origin": f"http://127.0.0.1:{PORT}",
         }
         self.target = ValidatedTarget(
-            url=f"https://{canonical_hostname(STAGING_API_HOST)}/v1/check",
-            hostname=canonical_hostname(STAGING_API_HOST),
+            url=f"https://{canonical_hostname("provider.example.com")}/v1/check",
+            hostname=canonical_hostname("provider.example.com"),
             scheme="https",
             port=443,
         )
@@ -255,6 +255,55 @@ class SessionManagementTests(unittest.TestCase):
         self.assertEqual(wrapped.json()["proxy_id"], first_id)
         self.assertEqual(wrapped.json()["rotation_count"], 2)
 
+    def test_auto_rotation_session_rotates_after_request_but_not_after_429(self):
+        first_id = self.add_proxy("Auto first", health_latency=20)
+        second_id = self.add_proxy("Auto second", health_latency=30)
+        session_response = self.client.post("/api/sessions", json={
+            "name": "Auto rotation",
+            "mode": "auto_rotation",
+            "proxy_ids": [first_id, second_id],
+        }, headers=self.headers)
+        self.assertEqual(session_response.status_code, 200)
+        session = session_response.json()
+
+        self.executor.response = {
+            "status_code": 200,
+            "latency_ms": 10,
+            "headers": {},
+            "body": "ok",
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+        response = self.client.post("/api/request", json={
+            "url": self.target.url, "session_id": session["id"],
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["proxy_id"], first_id)
+        self.assertEqual(response.json()["proxy_mode"], "auto_rotation")
+        self.assertEqual(response.json()["session_rotated_to"], "Auto second")
+        current = self.client.get(f"/api/sessions/{session['id']}", headers=self.headers).json()
+        self.assertEqual(current["proxy_id"], second_id)
+        self.assertEqual(current["rotation_count"], 1)
+
+        self.executor.response = {
+            "status_code": 429,
+            "latency_ms": 12,
+            "headers": {"retry-after": "10"},
+            "body": "rate limited",
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+        limited = self.client.post("/api/request", json={
+            "url": self.target.url, "session_id": session["id"],
+        }, headers=self.headers)
+        self.assertEqual(limited.status_code, 200)
+        self.assertEqual(limited.json()["proxy_id"], second_id)
+        self.assertEqual(limited.json()["status_code"], 429)
+        self.assertNotIn("session_rotated_to", limited.json())
+        unchanged = self.client.get(f"/api/sessions/{session['id']}", headers=self.headers).json()
+        self.assertEqual(unchanged["proxy_id"], second_id)
+        self.assertEqual(unchanged["rotation_count"], 1)
+
     def test_rotation_skips_members_without_healthy_status(self):
         first_id = self.add_proxy("Rotation one", health_latency=10)
         second_id = self.add_proxy("Rotation two")
@@ -323,7 +372,7 @@ class SessionManagementTests(unittest.TestCase):
         response = self.client.post(f"/api/sessions/{session['id']}/rotate", headers=self.headers)
         self.assertEqual(response.status_code, 409)
 
-    def test_previous_session_schema_migrates_to_rotation_mode(self):
+    def test_previous_session_schema_migrates_to_auto_rotation_mode(self):
         legacy_path = Path(self.temp_dir.name) / "legacy.sqlite3"
         connection = sqlite3.connect(legacy_path)
         connection.executescript(
@@ -362,7 +411,78 @@ class SessionManagementTests(unittest.TestCase):
             "proxy_pool": [],
             "started_at": "2025-01-02T00:00:00+00:00",
         })
+        legacy_store.create_session({
+            "id": "auto-rotation-session",
+            "name": "Auto rotation",
+            "mode": "auto_rotation",
+            "proxy_id": None,
+            "proxy_name": None,
+            "proxy_pool": [],
+            "started_at": "2025-01-03T00:00:00+00:00",
+        })
+        self.assertEqual(legacy_store.get_session("auto-rotation-session")["mode"], "auto_rotation")
         self.assertEqual(legacy_store.get_session("rotation-session")["mode"], "rotation")
+
+    def test_rotation_schema_migration_preserves_proxy_pool(self):
+        legacy_path = Path(self.temp_dir.name) / "rotation.sqlite3"
+        connection = sqlite3.connect(legacy_path)
+        connection.executescript(
+            """
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE proxies (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, protocol TEXT NOT NULL,
+                host TEXT NOT NULL, port INTEGER NOT NULL, credential_ref TEXT,
+                enabled INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO proxies VALUES
+                ('proxy-a', 'Proxy A', 'http', 'a.proxy.test', 8080, NULL, 1, 'now', 'now'),
+                ('proxy-b', 'Proxy B', 'http', 'b.proxy.test', 8080, NULL, 1, 'now', 'now');
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation')),
+                proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
+                proxy_name TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                rotation_count INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sessions VALUES
+                ('existing-rotation', 'Existing', 'rotation', 'proxy-a', 'Proxy A',
+                 '2025-01-01T00:00:00+00:00', NULL, 2);
+            CREATE TABLE session_proxies (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                proxy_id TEXT NOT NULL REFERENCES proxies(id) ON DELETE CASCADE,
+                proxy_name TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK(position >= 0),
+                PRIMARY KEY(session_id, proxy_id),
+                UNIQUE(session_id, position)
+            );
+            INSERT INTO session_proxies VALUES
+                ('existing-rotation', 'proxy-a', 'Proxy A', 0),
+                ('existing-rotation', 'proxy-b', 'Proxy B', 1);
+            """
+        )
+        connection.close()
+
+        migrated_store = SQLiteStore(legacy_path)
+        migrated_store.initialize()
+        migrated = migrated_store.get_session("existing-rotation")
+        self.assertEqual(migrated["rotation_count"], 2)
+        self.assertEqual([item["id"] for item in migrated["proxy_pool"]], ["proxy-a", "proxy-b"])
+        migrated_store.create_session({
+            "id": "new-auto",
+            "name": "New auto",
+            "mode": "auto_rotation",
+            "proxy_id": "proxy-a",
+            "proxy_name": "Proxy A",
+            "proxy_pool": [
+                {"id": "proxy-a", "name": "Proxy A"},
+                {"id": "proxy-b", "name": "Proxy B"},
+            ],
+            "started_at": "2025-01-02T00:00:00+00:00",
+        })
+        self.assertEqual(migrated_store.get_session("new-auto")["mode"], "auto_rotation")
 
     def test_direct_and_fixed_session_validation(self):
         proxy_id = self.add_proxy("Selected")

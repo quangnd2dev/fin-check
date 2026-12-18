@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#f5f6f8">
     <meta name="local-auth-token" content="__LOCAL_AUTH_TOKEN__">
-    <meta name="allowed-target-host" content="__ALLOWED_TARGET_HOST__">
     <title>Proxy Testing Agent</title>
     <link rel="stylesheet" href="styles.css">
     <script src="app.js" defer></script>
@@ -17,6 +16,10 @@
           <span class="brand-mark" aria-hidden="true">P</span>
           <span>proxy<span class="brand-light"> test agent</span></span>
         </a>
+        <nav class="topbar-nav" aria-label="Main navigation">
+          <a class="brand" href="/">Provider config</a>
+          <a class="brand" href="/bulk-login">Bulk login</a>
+        </nav>
         <span class="local-badge"><span id="healthDot" class="status-dot"></span><span id="healthText">AGENT STARTING</span></span>
       </header>
 
@@ -82,6 +85,9 @@
           <div class="proxy-list">
             <div class="proxy-list-heading">
               <strong>Configured proxies</strong>
+              <label class="config-field">Health-check provider
+                <select id="healthProvider">__PROVIDER_OPTIONS__</select>
+              </label>
               <button id="refreshProxiesButton" class="button button-quiet" type="button">Refresh</button>
             </div>
             <div class="table-frame">
@@ -102,7 +108,7 @@
                 <span>Add an HTTP, HTTPS, or SOCKS5 proxy to begin.</span>
               </div>
             </div>
-            <p class="table-footnote">Health checks send HEAD to the configured staging host. A response over 2 seconds is marked degraded.</p>
+            <p class="table-footnote">Health checks send HEAD to the configured provider hostname. A response over 2 seconds is marked degraded.</p>
           </div>
         </div>
       </section>
@@ -127,7 +133,8 @@
                   <option value="direct">Direct</option>
                   <option value="fixed">Fixed proxy</option>
                   <option value="sticky">Sticky</option>
-                  <option value="rotation">Controlled rotation</option>
+                  <option value="rotation">Controlled rotation (manual)</option>
+                  <option value="auto_rotation">Auto rotation</option>
                 </select>
               </label>
               <label id="sessionProxyField" class="config-field session-proxy-field">
@@ -177,7 +184,6 @@
             <p class="step-label">REQUEST</p>
             <h2 id="request-heading">Build a request</h2>
           </div>
-          <span class="format-hint">ALLOWED HOST: <span id="allowedHostLabel"></span></span>
         </div>
 
         <form id="requestForm">
@@ -292,7 +298,7 @@
             <button id="refreshRateLimitsButton" class="button button-quiet" type="button">Refresh</button>
           </div>
         </div>
-        <p class="table-footnote rate-limit-note">Retries are opt-in and bounded; HTTP 429 never triggers automatic proxy rotation. Rotation requires an explicit action on a controlled-rotation session.</p>
+            <p class="table-footnote rate-limit-note">Retries are opt-in and bounded; HTTP 429 never triggers automatic proxy rotation. Controlled rotation is manual; auto-rotation sessions advance only when no 429 occurred.</p>
         <div class="rate-limit-stats">
           <article><span>Requests</span><strong id="rateRequests">0</strong></article>
           <article><span>HTTP 429</span><strong id="rate429">0</strong></article>

@@ -36,6 +36,17 @@ def load_env_file(path):
 
 load_env_file(ROOT / ".env")
 
+
+def _positive_int_setting(name, default):
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError as error:
+        raise ValueError(f"{name} must be a positive integer.") from error
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 if LOG_LEVEL not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
     LOG_LEVEL = "INFO"
@@ -52,7 +63,6 @@ if not 1 <= PORT <= 65535:
     raise ValueError("PORT must be between 1 and 65535.")
 VERSION = "1.0.0"
 LOCAL_AUTH_TOKEN = secrets.token_urlsafe(32)
-STAGING_API_HOST = os.environ.get("STAGING_API_HOST", "staging.api-inovated.com").strip()
 ALLOWED_PRIVATE_TARGETS = frozenset(
     value.strip()
     for value in os.environ.get("ALLOWED_PRIVATE_TARGETS", "").split(",")
@@ -63,8 +73,15 @@ if not DATA_DIR.is_absolute():
     DATA_DIR = ROOT / DATA_DIR
 DB_PATH = DATA_DIR / "request_history.sqlite3"
 
-MAX_CONCURRENCY = 3
-MAX_API_REQUEST_BYTES = 64 * 1024
-MAX_REQUEST_BODY_BYTES = 32 * 1024
-MAX_REQUEST_HEADERS_BYTES = 16 * 1024
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_CONCURRENCY = _positive_int_setting("MAX_CONCURRENCY", 3)
+MAX_API_REQUEST_BYTES = _positive_int_setting("MAX_API_REQUEST_BYTES", 64 * 1024)
+MAX_REQUEST_BODY_BYTES = _positive_int_setting("MAX_REQUEST_BODY_BYTES", 32 * 1024)
+MAX_REQUEST_HEADERS_BYTES = _positive_int_setting("MAX_REQUEST_HEADERS_BYTES", 16 * 1024)
+MAX_RESPONSE_BYTES = _positive_int_setting("MAX_RESPONSE_BYTES", 2 * 1024 * 1024)
+HEALTH_CHECK_TIMEOUT = _positive_int_setting("HEALTH_CHECK_TIMEOUT", 10)
+DEGRADED_LATENCY_MS = _positive_int_setting("DEGRADED_LATENCY_MS", 2000)
+MAX_RETRY_DELAY_SECONDS = _positive_int_setting("MAX_RETRY_DELAY_SECONDS", 30)
+MAX_BULK_PROXY_LINES = _positive_int_setting("MAX_BULK_PROXY_LINES", 20)
+MAX_BULK_PROXY_LIST_LENGTH = _positive_int_setting("MAX_BULK_PROXY_LIST_LENGTH", 8192)
+MAX_BULK_ERROR_MESSAGE_LENGTH = _positive_int_setting("MAX_BULK_ERROR_MESSAGE_LENGTH", 4096)
+MAX_BULK_LOGIN_ACCOUNTS = _positive_int_setting("MAX_BULK_LOGIN_ACCOUNTS", 50)

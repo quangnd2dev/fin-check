@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f6f8">
+    <meta name="local-auth-token" content="__LOCAL_AUTH_TOKEN__">
+    <meta name="bulk-login-max-accounts" content="__MAX_BULK_LOGIN_ACCOUNTS__">
+    <meta name="bulk-login-max-concurrency" content="__MAX_CONCURRENCY__">
+    <title>Bulk login · Proxy Testing Agent</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="bulk-login.js" defer></script>
+  </head>
+  <body>
+    <main class="page-shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="Proxy Testing Agent">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>proxy<span class="brand-light"> test agent</span></span>
+        </a>
+        <nav class="topbar-nav" aria-label="Main navigation">
+          <a class="brand" href="/playground">Request playground</a>
+        </nav>
+      </header>
+
+      <section class="input-card provider-config-card" aria-labelledby="provider-config-heading">
+        <div class="section-heading">
+          <div>
+            <p class="step-label">PROVIDER CONFIG</p>
+            <h2 id="provider-config-heading">Provider configuration</h2>
+          </div>
+          <button class="button button-primary" type="button" data-open="">+ Add provider</button>
+        </div>
+        <p class="provider-config-feedback" role="status" aria-live="polite">__PROVIDER_FLASH__</p>
+        <div class="provider-list">__PROVIDER_CONFIG_ITEMS__</div>
+      </section>
+
+      <dialog id="providerDialog" class="provider-dialog">
+        <form method="post" action="/api/providers" autocomplete="off">
+          <input type="hidden" name="auth_token" value="__LOCAL_AUTH_TOKEN__">
+          <h2>Provider</h2>
+          <div class="provider-grid">
+            <label class="config-field">Provider
+              <select name="provider" required>__PROVIDER_CONFIG_OPTIONS__</select>
+            </label>
+            <label class="config-field">Hostname
+              <input name="hostname" type="text" maxlength="253" required spellcheck="false" placeholder="example.com">
+            </label>
+            <label class="config-field">app_id
+              <input name="app_id" type="text" maxlength="100" required spellcheck="false">
+            </label>
+            <label class="config-field">aff_id
+              <input name="aff_id" type="text" maxlength="100" required spellcheck="false">
+            </label>
+            <label class="config-field">version
+              <input name="version" type="text" maxlength="100" required spellcheck="false">
+            </label>
+          </div>
+          <p class="dialog-actions">
+            <button class="button button-quiet" type="button" data-close>Cancel</button>
+            <button class="button button-primary" type="submit">Save</button>
+          </p>
+        </form>
+      </dialog>
+
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow">AUTHORIZED TESTING <span>/</span> BULK LOGIN</p>
+        <h1 id="page-title">Bulk login</h1>
+        <p class="intro-copy">Check up to 50 test accounts against a configured provider with a staging/test hostname. The backend runs up to three logins per round through one proxy, then rotates to the next proxy line. An empty proxy list uses a direct connection; HTTP 429 stops later rounds without rotation or retry.</p>
+        <div class="privacy-note">
+          <span class="privacy-icon" aria-hidden="true">i</span>
+          <p><strong>Test accounts only.</strong> Account and proxy credentials are sent to the local agent; login credentials are forwarded to the configured provider. Passwords and failure response data appear in the results table for this page session and are omitted from exports. Proxy URLs remain in this page session. Neither is saved in browser storage or request history. Clear results to remove them from the page. Use only provider hosts and accounts you are authorized to test.</p>
+        </div>
+      </section>
+
+      <section class="input-card" aria-labelledby="input-heading">
+        <div class="section-heading">
+          <div>
+            <p class="step-label">INPUT</p>
+            <h2 id="input-heading">Add test accounts</h2>
+          </div>
+          <span class="format-hint">USERNAME|PASSWORD|PROVIDER</span>
+        </div>
+        <div class="provider-grid bulk-login-input">
+          <label class="config-field">Default provider
+            <select id="providerSelect" required>
+              <option value="" disabled selected>Choose a configured provider</option>
+              __PROVIDER_OPTIONS__
+            </select>
+          </label>
+        </div>
+        <label class="input-label" for="proxyListInput">Proxy list (optional)</label>
+        <textarea id="proxyListInput" class="bulk-login-textarea proxy-list-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="http://user:password@proxy.example:8080&#10;proxy-no-auth.example:8080&#10;proxy-2.example:8080:username:password"></textarea>
+        <p class="helper-copy bulk-proxy-help">One proxy per line. Use a full HTTP, HTTPS, or SOCKS5 URL, hostname:port (HTTP, no authentication), or hostname:port:username:password (HTTP). Up to three logins share one proxy per round; leave empty to connect directly.</p>
+        <label class="input-label" for="accountInput">Paste accounts</label>
+        <textarea id="accountInput" class="bulk-login-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="qa-user-1|test-password-1|rikvip&#10;qa-user-2|test-password-2&#10;&#10;One account per line. If the provider is omitted, the default provider is used."></textarea>
+        <div class="input-footer">
+          <span class="helper-copy">Paste pipe-delimited rows or select a CSV with username, password, and optional provider columns. The list stays available after a run; use Clear to remove it.</span>
+          <label class="file-picker" for="csvFile">
+            <span aria-hidden="true">＋</span> Choose CSV
+            <input id="csvFile" type="file" accept=".csv,text/csv,application/vnd.ms-excel">
+          </label>
+        </div>
+        <p id="fileName" class="file-name" aria-live="polite"></p>
+        <div class="bulk-login-actions">
+          <button id="runButton" class="button button-primary" type="button">Run bulk login <span aria-hidden="true">→</span></button>
+          <button id="stopButton" class="button button-quiet" type="button" disabled>Stop queued requests</button>
+          <button id="clearButton" class="button button-quiet" type="button">Clear</button>
+          <span id="inputFeedback" class="feedback" role="status" aria-live="polite"></span>
+        </div>
+      </section>
+
+      <section class="results-section" aria-labelledby="results-heading">
+        <div class="results-heading">
+          <div>
+            <p class="step-label">RESULTS</p>
+            <h2 id="results-heading">Login checks <span id="rowCount" class="count-badge">0</span></h2>
+          </div>
+          <div class="results-actions">
+            <span class="results-caption">Exports omit passwords and raw responses.</span>
+            <button id="exportButton" class="button button-quiet" type="button" disabled>Export results</button>
+          </div>
+        </div>
+        <div class="bulk-login-filters" role="group" aria-label="Filter login results">
+          <label class="filter-field">Provider
+            <select id="providerFilter">
+              <option value="">All providers</option>
+              __PROVIDER_OPTIONS__
+            </select>
+          </label>
+          <label class="filter-field">Status
+            <select id="statusFilter">
+              <option value="">All statuses</option>
+              <option value="queued">Queued</option>
+              <option value="checking">Checking</option>
+              <option value="success">Success</option>
+              <option value="failure">Failure</option>
+              <option value="error">Request error</option>
+              <option value="stopped">Stopped</option>
+            </select>
+          </label>
+          <button id="resetFiltersButton" class="button button-quiet" type="button" disabled>Reset filters</button>
+        </div>
+        <div class="table-frame">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col" class="number-column">#</th>
+                <th scope="col">Username</th>
+                <th scope="col">Password</th>
+                <th scope="col" class="provider-column">Provider</th>
+                <th scope="col" class="amount-column">Balance</th>
+                <th scope="col" class="check-column">Result</th>
+                <th scope="col">HTTP</th>
+                <th scope="col">Error / response data</th>
+              </tr>
+            </thead>
+            <tbody id="accountRows"></tbody>
+          </table>
+          <div id="emptyState" class="empty-state">
+            <span class="empty-icon" aria-hidden="true">⌁</span>
+            <strong id="emptyTitle">No accounts yet</strong>
+            <span id="emptyDescription">Paste test accounts or choose a CSV to start.</span>
+          </div>
+        </div>
+        <p class="table-footnote"><span class="status-dot status-dot-muted"></span> Success requires an HTTP 2xx response and provider JSON status OK with code 200. Stopping prevents queued requests; requests already sent may still finish upstream.</p>
+      </section>
+
+      <footer class="page-footer">
+        <span>PROXY TESTING AGENT</span>
+        <span>TEST ACCOUNTS ONLY · MAX 3 CONCURRENT</span>
+      </footer>
+    </main>
+    <script id="providerData" type="application/json">__PROVIDER_CONFIG_DATA__</script>
+    <script>
+      const data = JSON.parse(document.querySelector('#providerData').textContent);
+      const dialog = document.querySelector('#providerDialog');
+      const form = dialog.querySelector('form');
+      function fill() {
+        const provider = data[form.provider.value];
+        for (const key of ['hostname', 'app_id', 'aff_id', 'version']) {
+          form[key].value = provider[key];
+        }
+      }
+      form.provider.addEventListener('change', fill);
+      dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
+      document.addEventListener('click', (event) => {
+        const button = event.target.closest('[data-open]');
+        if (!button) return;
+        const names = Object.keys(data);
+        form.provider.value = button.dataset.open || names.find((name) => !data[name].hostname) || names[0];
+        fill();
+        dialog.showModal();
+      });
+    </script>
+  </body>
+</html>

@@ -4,7 +4,7 @@ import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .config import ALLOWED_PRIVATE_TARGETS, PORT, STAGING_API_HOST
+from .config import ALLOWED_PRIVATE_TARGETS, PORT
 
 
 class UnsafeDestination(ValueError):
@@ -105,9 +105,6 @@ def validate_request_url(url, resolver=None, allowed_private_hosts=None):
     if parsed.username is not None or parsed.password is not None or parsed.fragment:
         raise UnsafeDestination("Target URL credentials and fragments are not permitted.")
     hostname = canonical_hostname(hostname_value)
-    configured_hostname = canonical_hostname(STAGING_API_HOST)
-    if hostname != configured_hostname:
-        raise UnsafeDestination("Target host is not in the configured allowlist.")
     port = 80 if scheme == "http" else 443
     if explicit_port not in (None, port):
         raise UnsafeDestination("Only the default HTTP or HTTPS port is permitted.")

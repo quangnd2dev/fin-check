@@ -4,6 +4,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+PROVIDER_FIELDS = ("app_id", "aff_id", "version")
+
+
 class SQLiteStore:
     def __init__(self, path):
         self.path = Path(path)
@@ -114,17 +117,38 @@ class SQLiteStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_configs (
+                    provider TEXT PRIMARY KEY,
+                    hostname TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(provider_configs)")}
+            for column in PROVIDER_FIELDS:
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE provider_configs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            legacy_fields = {"fg", "sign"} & columns
+            if legacy_fields:
+                assignments = ", ".join(f"{column} = ''" for column in sorted(legacy_fields))
+                conditions = " OR ".join(f"{column} != ''" for column in sorted(legacy_fields))
+                connection.execute(
+                    f"UPDATE provider_configs SET {assignments} WHERE {conditions}"
+                )
             existing_sessions = connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
             ).fetchone()
             session_table_sql = existing_sessions["sql"] if existing_sessions else None
+            session_proxy_rows = []
             if existing_sessions is None:
                 connection.execute(
                     """
                     CREATE TABLE sessions (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
-                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation')),
+                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation', 'auto_rotation')),
                         proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
                         proxy_name TEXT,
                         started_at TEXT NOT NULL,
@@ -133,14 +157,28 @@ class SQLiteStore:
                     )
                     """
                 )
-            elif "'rotation'" not in session_table_sql:
+            elif "'auto_rotation'" not in session_table_sql:
+                session_columns = {
+                    row["name"] for row in connection.execute("PRAGMA table_info(sessions)")
+                }
+                has_session_proxies = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_proxies'"
+                ).fetchone()
+                if has_session_proxies:
+                    session_proxy_rows = [
+                        dict(row) for row in connection.execute(
+                            "SELECT session_id, proxy_id, proxy_name, position FROM session_proxies"
+                        )
+                    ]
+                    connection.execute("DROP TABLE session_proxies")
                 connection.execute("DROP INDEX IF EXISTS sessions_started_at")
+                connection.execute("DROP TABLE IF EXISTS sessions_v2")
                 connection.execute(
                     """
                     CREATE TABLE sessions_v2 (
                         id TEXT PRIMARY KEY,
                         name TEXT NOT NULL,
-                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation')),
+                        mode TEXT NOT NULL CHECK(mode IN ('direct', 'fixed', 'sticky', 'rotation', 'auto_rotation')),
                         proxy_id TEXT REFERENCES proxies(id) ON DELETE SET NULL,
                         proxy_name TEXT,
                         started_at TEXT NOT NULL,
@@ -149,11 +187,12 @@ class SQLiteStore:
                     )
                     """
                 )
+                rotation_count = "rotation_count" if "rotation_count" in session_columns else "0"
                 connection.execute(
-                    """
+                    f"""
                     INSERT INTO sessions_v2
-                        (id, name, mode, proxy_id, proxy_name, started_at, ended_at)
-                    SELECT id, name, mode, proxy_id, proxy_name, started_at, ended_at
+                        (id, name, mode, proxy_id, proxy_name, started_at, ended_at, rotation_count)
+                    SELECT id, name, mode, proxy_id, proxy_name, started_at, ended_at, {rotation_count}
                     FROM sessions
                     """
                 )
@@ -187,6 +226,17 @@ class SQLiteStore:
                 "CREATE INDEX IF NOT EXISTS session_proxies_proxy "
                 "ON session_proxies(proxy_id, session_id)"
             )
+            if session_proxy_rows:
+                connection.executemany(
+                    """
+                    INSERT INTO session_proxies (session_id, proxy_id, proxy_name, position)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (row["session_id"], row["proxy_id"], row["proxy_name"], row["position"])
+                        for row in session_proxy_rows
+                    ],
+                )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS proxy_health (
@@ -397,6 +447,29 @@ class SQLiteStore:
             cursor = connection.execute("DELETE FROM request_history")
             return cursor.rowcount
 
+    def save_provider(self, provider, hostname, updated_at, **fields):
+        values = [fields.get(name, "") for name in PROVIDER_FIELDS]
+        with self._connection() as connection:
+            connection.execute(
+                f"""
+                INSERT INTO provider_configs (provider, hostname, updated_at, {", ".join(PROVIDER_FIELDS)})
+                VALUES (?, ?, ?, {", ".join("?" * len(PROVIDER_FIELDS))})
+                ON CONFLICT(provider) DO UPDATE SET hostname = excluded.hostname, updated_at = excluded.updated_at,
+                    {", ".join(f"{name} = excluded.{name}" for name in PROVIDER_FIELDS)}
+                """,
+                (provider, hostname, updated_at, *values),
+            )
+
+    def get_provider(self, provider):
+        with self._connection() as connection:
+            row = connection.execute("SELECT * FROM provider_configs WHERE provider = ?", (provider,)).fetchone()
+        return self._as_dict(row)
+
+    def list_providers(self):
+        with self._connection() as connection:
+            rows = connection.execute("SELECT * FROM provider_configs ORDER BY provider").fetchall()
+        return [dict(row) for row in rows]
+
     def create_proxy(self, proxy):
         with self._connection() as connection:
             connection.execute(
@@ -579,7 +652,7 @@ class SQLiteStore:
                 """
                 UPDATE sessions
                 SET proxy_id = ?, proxy_name = ?, rotation_count = rotation_count + 1
-                WHERE id = ? AND mode = 'rotation' AND ended_at IS NULL AND proxy_id = ?
+                WHERE id = ? AND mode IN ('rotation', 'auto_rotation') AND ended_at IS NULL AND proxy_id = ?
                 """,
                 (proxy_id, proxy_name, session_id, expected_proxy_id),
             )
