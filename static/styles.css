@@ -165,9 +165,8 @@ td { min-height: 44px; padding: 11px 12px; border-top: 1px solid #edf0f3; color:
 .topbar-nav { display: flex; align-items: center; gap: 16px; }
 .topbar-nav .brand { font-size: 12px; font-weight: 600; white-space: nowrap; }
 .bulk-login-input { margin-top: 16px; }
-.bulk-session-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; margin-top: 14px; }
-.bulk-session-controls .button { white-space: nowrap; }
-.bulk-session-feedback { display: block; min-height: 17px; margin-top: 6px; }
+.bulk-login-textarea.proxy-list-textarea { min-height: 86px; margin-top: 0; }
+.bulk-proxy-help { display: block; margin-top: 8px; }
 .password-cell { min-width: 168px; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .bulk-login-textarea { display: block; width: 100%; min-height: 142px; resize: vertical; padding: 14px 15px; border: 1px solid #dfe4eb; border-radius: 8px; outline: none; background: #fcfcfd; color: var(--ink); font: 12px/1.8 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .bulk-login-textarea::placeholder { color: #a1a9b3; }
@@ -205,8 +204,6 @@ td { min-height: 44px; padding: 11px 12px; border-top: 1px solid #edf0f3; color:
   .topbar { height: auto; min-height: 64px; padding: 10px 0; flex-wrap: wrap; }
   .topbar-nav { order: 3; width: 100%; justify-content: space-between; gap: 10px; }
   .input-footer { align-items: flex-start; flex-direction: column; gap: 8px; }
-  .bulk-session-controls { grid-template-columns: 1fr 1fr; }
-  .bulk-session-controls label { grid-column: 1 / -1; }
   .bulk-login-actions { align-items: flex-start; }
   .bulk-login-actions .feedback { flex-basis: 100%; }
   .bulk-login-filters { align-items: stretch; }

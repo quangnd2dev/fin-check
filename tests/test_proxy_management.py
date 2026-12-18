@@ -429,15 +429,21 @@ class ProviderConfigTests(unittest.TestCase):
         ):
             page = self.client.get("/bulk-login").text
             response = self.client.post("/api/bulk-login", json={
-                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
             }, headers=self.headers)
 
         self.assertIn('<option value="rikvip">rikvip</option>', page)
         self.assertNotIn("private-fg", page)
+        self.assertIn('id="proxyListInput"', page)
+        self.assertNotIn("bulkSessionSelect", page)
         self.assertNotIn("private-sign", page)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            "status": "success", "http_status": 200, "balance": "19.50",
+            "items": [{"status": "success", "http_status": 200, "balance": "19.50"}],
+            "next_rotation_index": 0,
+            "stop": False,
         })
         request_payload, target, proxy_url = self.executor.calls[0]
         self.assertEqual(request_payload.url, "https://staging.provider.example.com/user/login.aspx")
@@ -468,10 +474,154 @@ class ProviderConfigTests(unittest.TestCase):
             "body_encoding": "utf-8", "error": None,
         }]
         response = self.client.post("/api/bulk-login", json={
-            "provider": "rikvip", "username": "qa-user", "password": "bad-password",
+            "accounts": [{
+                "provider": "rikvip", "username": "qa-user", "password": "bad-password",
+            }],
         }, headers=self.headers)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "failure", "http_status": 200, "balance": None})
+        self.assertEqual(response.json()["items"], [{
+            "status": "failure", "http_status": 200, "balance": None,
+        }])
+
+    def test_bulk_login_rotates_proxy_list_per_round_and_keeps_secrets_out_of_history(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="private-fg", sign="private-sign",
+        )
+        success = {
+            "status_code": 200,
+            "latency_ms": 12.5,
+            "headers": {},
+            "body": '{"status":"OK","code":200,"data":[{"main_balance":"19.50"}]}',
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+        self.executor.results = [dict(success), dict(success), dict(success)]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            first = self.client.post("/api/bulk-login", json={
+                "accounts": [
+                    {"provider": "rikvip", "username": "qa-user-1", "password": "test-password"},
+                    {"provider": "rikvip", "username": "qa-user-2", "password": "test-password"},
+                ],
+                "proxy_list": (
+                    "http://private-user:private-pass@proxy-one.example:8080\n"
+                    "socks5://proxy-two.example:1080"
+                ),
+                "rotation_index": 0,
+            }, headers=self.headers)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.json()["next_rotation_index"], 1)
+            self.assertFalse(first.json()["stop"])
+            self.assertEqual(len(first.json()["items"]), 2)
+
+            second = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user-3", "password": "test-password",
+                }],
+                "proxy_list": (
+                    "http://private-user:private-pass@proxy-one.example:8080\n"
+                    "socks5://proxy-two.example:1080"
+                ),
+                "rotation_index": first.json()["next_rotation_index"],
+            }, headers=self.headers)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.json()["next_rotation_index"], 0)
+
+        self.assertEqual(
+            [call[2] for call in self.executor.calls],
+            [
+                "http://private-user:private-pass@proxy-one.example:8080",
+                "http://private-user:private-pass@proxy-one.example:8080",
+                "socks5://proxy-two.example:1080",
+            ],
+        )
+        with closing(sqlite3.connect(self.store.path)) as db:
+            rows = db.execute("SELECT * FROM request_history").fetchall()
+        history = repr(rows)
+        for secret in ("private-user", "private-pass", "proxy-one.example", "test-password"):
+            self.assertNotIn(secret, history)
+
+    def test_bulk_login_empty_proxy_list_uses_direct_connection(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="private-fg", sign="private-sign",
+        )
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "",
+            }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["next_rotation_index"], 0)
+        self.assertFalse(response.json()["stop"])
+        self.assertEqual(self.executor.calls[0][2], "")
+
+    def test_bulk_login_429_stops_round_without_advancing_proxy(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="private-fg", sign="private-sign",
+        )
+        limited = {
+            "status_code": 429,
+            "latency_ms": 15,
+            "headers": {"retry-after": "10"},
+            "body": "rate limited",
+            "body_encoding": "utf-8",
+            "error": None,
+        }
+        self.executor.results = [dict(limited), dict(limited)]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [
+                    {"provider": "rikvip", "username": "qa-user-1", "password": "test-password"},
+                    {"provider": "rikvip", "username": "qa-user-2", "password": "test-password"},
+                ],
+                "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+                "rotation_index": 1,
+            }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["stop"])
+        self.assertEqual(response.json()["next_rotation_index"], 1)
+        self.assertEqual(len(self.executor.calls), 2)
+        self.assertEqual(
+            {call[2] for call in self.executor.calls},
+            {"http://proxy-two.example:8080"},
+        )
+
+    def test_bulk_login_rejects_invalid_proxy_list_without_echoing_credentials(self):
+        response = self.client.post("/api/bulk-login", json={
+            "accounts": [{
+                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+            }],
+            "proxy_list": "ftp://private-user:private-pass@proxy.example:21",
+        }, headers=self.headers)
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("private-user", response.text)
+        self.assertNotIn("private-pass", response.text)
+        self.assertEqual(self.executor.calls, [])
 
     def test_bulk_login_rejects_non_test_hostname_before_request(self):
         self.store.save_provider(
@@ -480,14 +630,18 @@ class ProviderConfigTests(unittest.TestCase):
             fg="private-fg", sign="private-sign",
         )
         response = self.client.post("/api/bulk-login", json={
-            "provider": "rikvip", "username": "qa-user", "password": "test-password",
+            "accounts": [{
+                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+            }],
         }, headers=self.headers)
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.executor.calls, [])
 
     def test_bulk_login_rejects_unknown_provider_before_request(self):
         response = self.client.post("/api/bulk-login", json={
-            "provider": "unknown", "username": "qa-user", "password": "test-password",
+            "accounts": [{
+                "provider": "unknown", "username": "qa-user", "password": "test-password",
+            }],
         }, headers=self.headers)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(self.executor.calls, [])

@@ -25,10 +25,10 @@
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">AUTHORIZED TESTING <span>/</span> BULK LOGIN</p>
         <h1 id="page-title">Bulk login</h1>
-        <p class="intro-copy">Check up to 50 test accounts against a configured provider with a staging/test hostname. Requests use its fixed HTTPS login endpoint; at most three run concurrently, with no automatic retries.</p>
+        <p class="intro-copy">Check up to 50 test accounts against a configured provider with a staging/test hostname. The backend runs up to three logins per round through one proxy, then rotates to the next proxy line. An empty proxy list uses a direct connection; HTTP 429 stops later rounds without rotation or retry.</p>
         <div class="privacy-note">
           <span class="privacy-icon" aria-hidden="true">i</span>
-          <p><strong>Test accounts only.</strong> Credentials are sent to the local agent and the configured provider. Passwords appear in the results table for this page session and are omitted from exports. They are not saved in browser storage or request history. Clear results to remove them from the page. Use only provider hosts and accounts you are authorized to test.</p>
+          <p><strong>Test accounts only.</strong> Account and proxy credentials are sent to the local agent; login credentials are forwarded to the configured provider. Passwords appear in the results table for this page session and are omitted from exports. Proxy URLs remain in this page session. Neither is saved in browser storage or request history. Clear results to remove both from the page. Use only provider hosts and accounts you are authorized to test.</p>
         </div>
       </section>
 
@@ -48,17 +48,9 @@
             </select>
           </label>
         </div>
-        <div class="bulk-session-controls">
-          <label class="config-field">Connection session
-            <select id="bulkSessionSelect">
-              <option value="">Direct connection (no session)</option>
-            </select>
-          </label>
-          <button id="refreshBulkSessionsButton" class="button button-quiet" type="button">Refresh sessions</button>
-          <button id="rotateBulkSessionButton" class="button button-quiet" type="button" hidden disabled>Rotate session</button>
-        </div>
-        <p id="bulkSessionNote" class="table-footnote">Bulk login uses a direct connection until a session is selected. Rotation is manual; HTTP 429 never rotates or retries.</p>
-        <p id="bulkSessionFeedback" class="feedback bulk-session-feedback" role="status" aria-live="polite"></p>
+        <label class="input-label" for="proxyListInput">Proxy list (optional)</label>
+        <textarea id="proxyListInput" class="bulk-login-textarea proxy-list-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="http://user:password@proxy.example:8080&#10;socks5://proxy-2.example:1080"></textarea>
+        <p class="helper-copy bulk-proxy-help">One full HTTP, HTTPS, or SOCKS5 proxy URL per line. Up to three logins share a proxy per round; leave empty to connect directly.</p>
         <label class="input-label" for="accountInput">Paste accounts</label>
         <textarea id="accountInput" class="bulk-login-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="qa-user-1|test-password-1|rikvip&#10;qa-user-2|test-password-2&#10;&#10;One account per line. If the provider is omitted, the default provider is used."></textarea>
         <div class="input-footer">

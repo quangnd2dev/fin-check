@@ -10,7 +10,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -50,6 +50,8 @@ PROXY_EDIT_FORM_PATH = re.compile(r"^/api/proxies/[^/]+/edit$")
 HEALTH_CHECK_TIMEOUT = 10
 DEGRADED_LATENCY_MS = 2000
 MAX_RETRY_DELAY_SECONDS = 30
+MAX_BULK_PROXY_LINES = 20
+MAX_BULK_PROXY_LIST_LENGTH = 8192
 BULK_LOGIN_TEST_HOST_PATTERN = re.compile(r"(?:^|[.-])(?:staging|stage|test|qa|sandbox)(?:[.-]|$)")
 
 
@@ -72,14 +74,73 @@ class SessionConfig(BaseModel):
     proxy_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
-class BulkLoginPayload(BaseModel):
+class BulkLoginAccount(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     provider: str = Field(min_length=1, max_length=64)
     username: str = Field(min_length=1, max_length=256)
     password: str = Field(min_length=1, max_length=256)
-    session_id: str | None = Field(default=None, min_length=1, max_length=64)
-    defer_auto_rotation: bool = False
+
+
+class BulkLoginPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    accounts: list[BulkLoginAccount] = Field(min_length=1, max_length=MAX_CONCURRENCY)
+    proxy_list: str = Field(default="", max_length=MAX_BULK_PROXY_LIST_LENGTH)
+    rotation_index: int = Field(default=0, ge=0, le=1_000_000)
+
+
+def _parse_bulk_proxy_list(value):
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if len(lines) > MAX_BULK_PROXY_LINES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Proxy list supports at most {MAX_BULK_PROXY_LINES} entries.",
+        )
+
+    proxy_urls = []
+    for line in lines:
+        try:
+            if len(line) > 2048 or any(ord(char) <= 0x20 or ord(char) == 0x7F for char in line):
+                raise ValueError("Proxy URL contains invalid characters.")
+            parsed = urlsplit(line)
+            protocol = parsed.scheme.lower()
+            hostname = parsed.hostname
+            port = parsed.port
+            username = parsed.username
+            password = parsed.password
+            if (
+                protocol not in {"http", "https", "socks5"}
+                or not hostname
+                or port is None
+                or not 1 <= port <= 65535
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+                or (username is None) != (password is None)
+            ):
+                raise ValueError("Proxy URL is invalid.")
+
+            host = validate_proxy_host(hostname)
+            credentials = None
+            if username is not None:
+                decoded_credentials = (
+                    unquote(username, errors="strict"),
+                    unquote(password, errors="strict"),
+                )
+                if not all(decoded_credentials):
+                    raise ValueError("Proxy credentials are incomplete.")
+                credentials = decoded_credentials
+            proxy_urls.append(build_proxy_url(
+                {"protocol": protocol, "host": host, "port": port},
+                credentials,
+            ))
+        except (UnicodeError, ValueError) as error:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid proxy entry. Use one full HTTP, HTTPS, or SOCKS5 proxy URL per line.",
+            ) from error
+    return proxy_urls
 
 
 def _validated_proxy_config(data):
@@ -194,16 +255,16 @@ class RequestLimiter:
         self.active = 0
         self.lock = asyncio.Lock()
 
-    async def acquire(self):
+    async def acquire(self, count=1):
         async with self.lock:
-            if self.active >= self.limit:
+            if count < 1 or count > self.limit or self.active + count > self.limit:
                 return False
-            self.active += 1
+            self.active += count
             return True
 
-    async def release(self):
+    async def release(self, count=1):
         async with self.lock:
-            self.active -= 1
+            self.active -= count
 
 
 class RequestBodyLimitMiddleware:
@@ -443,177 +504,150 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         except ValidationError as error:
             raise HTTPException(status_code=400, detail="Invalid bulk-login request.") from error
 
-        username = payload.username.strip()
-        provider_name = payload.provider.strip().lower()
-        if not username:
-            raise HTTPException(status_code=400, detail="Username cannot be empty.")
-        if provider_name not in PROVIDERS:
-            raise HTTPException(status_code=400, detail="Unknown provider.")
-        provider_config = store.get_provider(provider_name)
-        if provider_config is None or not all(provider_config.get(field) for field in PROVIDER_FIELDS):
-            raise HTTPException(status_code=409, detail="Configure this provider before bulk login.")
-        if not BULK_LOGIN_TEST_HOST_PATTERN.search(provider_config["hostname"]):
-            raise HTTPException(status_code=409, detail="Bulk login requires a staging/test hostname.")
+        proxy_urls = _parse_bulk_proxy_list(payload.proxy_list)
+        proxy_index = payload.rotation_index % len(proxy_urls) if proxy_urls else 0
+        proxy_url = proxy_urls[proxy_index] if proxy_urls else ""
+        proxy_mode = "bulk_list" if proxy_urls else "direct"
 
-        login_url = f"https://{provider_config['hostname']}/user/login.aspx"
-        try:
-            target = validate_request_url(login_url)
-        except UnsafeDestination as error:
-            raise HTTPException(status_code=403, detail="Configured target is not permitted.") from error
+        jobs = []
+        for account in payload.accounts:
+            username = account.username.strip()
+            provider_name = account.provider.strip().lower()
+            if not username:
+                raise HTTPException(status_code=400, detail="Username cannot be empty.")
+            if provider_name not in PROVIDERS:
+                raise HTTPException(status_code=400, detail="Unknown provider.")
+            provider_config = store.get_provider(provider_name)
+            if provider_config is None or not all(provider_config.get(field) for field in PROVIDER_FIELDS):
+                raise HTTPException(status_code=409, detail="Configure this provider before bulk login.")
+            if not BULK_LOGIN_TEST_HOST_PATTERN.search(provider_config["hostname"]):
+                raise HTTPException(status_code=409, detail="Bulk login requires a staging/test hostname.")
 
-        request_payload = RequestPayload(
-            url=login_url,
-            method="POST",
-            headers={"Accept": "application/json"},
-            body_type="json",
-            body={
-                "username": username,
-                "password": payload.password,
-                **{field: provider_config[field] for field in PROVIDER_FIELDS},
-            },
-            timeout=30,
-            max_retries=0,
-        )
-        try:
-            validate_request_payload(request_payload)
-        except ValueError as error:
-            raise HTTPException(status_code=400, detail="Bulk-login request exceeds the size limit.") from error
+            login_url = f"https://{provider_config['hostname']}/user/login.aspx"
+            try:
+                target = validate_request_url(login_url)
+            except UnsafeDestination as error:
+                raise HTTPException(status_code=403, detail="Configured target is not permitted.") from error
 
-        proxy_url = ""
-        proxy_id = None
-        proxy_mode = "direct"
-        session = None
-        if payload.session_id:
-            session = store.get_session(payload.session_id)
-            if session is None:
-                raise HTTPException(status_code=404, detail="Session not found.")
-            if session["ended_at"] is not None:
-                raise HTTPException(status_code=409, detail="Session is closed.")
-            if session["mode"] != "direct":
-                proxy_id = session["proxy_id"]
-                proxy_mode = session["mode"]
-                if not proxy_id:
-                    raise HTTPException(status_code=409, detail="Session proxy is unavailable.")
-            if proxy_id:
-                proxy = store.get_proxy_for_use(proxy_id)
-                if proxy is None:
-                    raise HTTPException(status_code=409, detail="Session proxy is unavailable.")
-                if not proxy["enabled"]:
-                    raise HTTPException(status_code=409, detail="Selected proxy is disabled.")
-                try:
-                    credentials = (
-                        credential_store.get_credentials(proxy["credential_ref"])
-                        if proxy["credential_ref"]
-                        else None
-                    )
-                    proxy_url = build_proxy_url(proxy, credentials)
-                except CredentialStoreUnavailable as error:
-                    raise HTTPException(status_code=503, detail=str(error)) from error
-        if payload.defer_auto_rotation and (
-            session is None or session["mode"] != "auto_rotation"
-        ):
-            raise HTTPException(status_code=400, detail="Only auto-rotation sessions can defer rotation.")
+            request_payload = RequestPayload(
+                url=login_url,
+                method="POST",
+                headers={"Accept": "application/json"},
+                body_type="json",
+                body={
+                    "username": username,
+                    "password": account.password,
+                    **{field: provider_config[field] for field in PROVIDER_FIELDS},
+                },
+                timeout=30,
+                max_retries=0,
+            )
+            try:
+                validate_request_payload(request_payload)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail="Bulk-login request exceeds the size limit.") from error
+            jobs.append((request_payload, target))
 
         limiter = request.app.state.request_limiter
-        if not await limiter.acquire():
+        if not await limiter.acquire(len(jobs)):
             raise HTTPException(status_code=429, detail="Request concurrency limit reached.")
         try:
-            result = await request.app.state.request_executor(request_payload, target, proxy_url=proxy_url)
+            results = await asyncio.gather(*(
+                request.app.state.request_executor(request_payload, target, proxy_url=proxy_url)
+                for request_payload, target in jobs
+            ))
         finally:
-            await limiter.release()
+            await limiter.release(len(jobs))
 
-        session_rotation = None
-        if (
-            session is not None
-            and session["mode"] == "auto_rotation"
-            and not payload.defer_auto_rotation
-            and result.get("status_code") != 429
-        ):
-            try:
-                updated_session = advance_session_rotation(session["id"])
-                session_rotation = {"rotated_to": updated_session["proxy_name"]}
-            except HTTPException as error:
-                session_rotation = {"error": error.detail}
-
-        response_headers = result.get("headers") or {}
-        status_code = result.get("status_code")
-        retry_after_seconds = _retry_after_seconds(response_headers)
-        rate_limit_scope = _rate_limit_scope(response_headers, status_code)
-        created_at = _now()
-        request_id = uuid.uuid4().hex
-        rate_limit_events = []
-        if status_code in {403, 429}:
-            rate_limit_events.append({
+        items = []
+        rate_limited = False
+        for (request_payload, target), result in zip(jobs, results):
+            response_headers = result.get("headers") or {}
+            status_code = result.get("status_code")
+            retry_after_seconds = _retry_after_seconds(response_headers)
+            rate_limit_scope = _rate_limit_scope(response_headers, status_code)
+            created_at = _now()
+            request_id = uuid.uuid4().hex
+            rate_limit_events = []
+            if status_code in {403, 429}:
+                rate_limit_events.append({
+                    "request_id": request_id,
+                    "attempt_number": 1,
+                    "target_host": target.hostname,
+                    "status_code": status_code,
+                    "latency_ms": result["latency_ms"],
+                    "retry_after_seconds": retry_after_seconds,
+                    "rate_limit_scope": rate_limit_scope,
+                    "created_at": created_at,
+                })
+            request.app.state.history_store.record({
                 "request_id": request_id,
-                "attempt_number": 1,
+                "method": "POST",
                 "target_host": target.hostname,
                 "status_code": status_code,
                 "latency_ms": result["latency_ms"],
+                "error": result.get("error"),
+                "created_at": created_at,
+                "proxy_id": None,
+                "proxy_mode": proxy_mode,
+                "session_id": None,
                 "retry_after_seconds": retry_after_seconds,
                 "rate_limit_scope": rate_limit_scope,
-                "created_at": created_at,
-            })
-        request.app.state.history_store.record({
-            "request_id": request_id,
-            "method": "POST",
-            "target_host": target.hostname,
-            "status_code": status_code,
-            "latency_ms": result["latency_ms"],
-            "error": result.get("error"),
-            "created_at": created_at,
-            "proxy_id": proxy_id,
-            "proxy_mode": proxy_mode,
-            "session_id": payload.session_id,
-            "retry_after_seconds": retry_after_seconds,
-            "rate_limit_scope": rate_limit_scope,
-            "retry_count": 0,
-        }, rate_limit_events)
+                "retry_count": 0,
+            }, rate_limit_events)
 
-        response_payload = None
-        if result.get("body_encoding") != "base64":
+            response_payload = None
+            if result.get("body_encoding") != "base64":
+                try:
+                    response_payload = json.loads(result.get("body") or "")
+                except (TypeError, ValueError):
+                    pass
+            code = response_payload.get("code") if isinstance(response_payload, dict) else None
             try:
-                response_payload = json.loads(result.get("body") or "")
-            except (TypeError, ValueError):
-                pass
-        code = response_payload.get("code") if isinstance(response_payload, dict) else None
-        try:
-            code_is_success = not isinstance(code, bool) and float(code) == 200
-        except (TypeError, ValueError, OverflowError):
-            code_is_success = False
-        is_success = (
-            isinstance(status_code, int)
-            and 200 <= status_code < 300
-            and result.get("error") is None
-            and isinstance(response_payload, dict)
-            and response_payload.get("status") == "OK"
-            and code_is_success
-        )
+                code_is_success = not isinstance(code, bool) and float(code) == 200
+            except (TypeError, ValueError, OverflowError):
+                code_is_success = False
+            is_success = (
+                isinstance(status_code, int)
+                and 200 <= status_code < 300
+                and result.get("error") is None
+                and isinstance(response_payload, dict)
+                and response_payload.get("status") == "OK"
+                and code_is_success
+            )
 
-        balance = None
-        data = response_payload.get("data") if isinstance(response_payload, dict) else None
-        if is_success and isinstance(data, list) and data and isinstance(data[0], dict):
-            value = data[0].get("main_balance")
-            if isinstance(value, str) and value.strip():
-                try:
-                    if math.isfinite(float(value)):
-                        balance = value.strip()
-                except (ValueError, OverflowError):
-                    pass
-            elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                try:
-                    if math.isfinite(float(value)):
-                        balance = str(value)
-                except (ValueError, OverflowError):
-                    pass
+            balance = None
+            data = response_payload.get("data") if isinstance(response_payload, dict) else None
+            if is_success and isinstance(data, list) and data and isinstance(data[0], dict):
+                value = data[0].get("main_balance")
+                if isinstance(value, str) and value.strip():
+                    try:
+                        if math.isfinite(float(value)):
+                            balance = value.strip()
+                    except (ValueError, OverflowError):
+                        pass
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    try:
+                        if math.isfinite(float(value)):
+                            balance = str(value)
+                    except (ValueError, OverflowError):
+                        pass
 
-        response = {
-            "status": "success" if is_success else ("error" if status_code is None or result.get("error") else "failure"),
-            "http_status": status_code,
-            "balance": balance,
+            items.append({
+                "status": "success" if is_success else ("error" if status_code is None or result.get("error") else "failure"),
+                "http_status": status_code,
+                "balance": balance,
+            })
+            rate_limited = rate_limited or status_code == 429
+
+        next_rotation_index = proxy_index
+        if proxy_urls and not rate_limited:
+            next_rotation_index = (proxy_index + 1) % len(proxy_urls)
+        return {
+            "items": items,
+            "next_rotation_index": next_rotation_index,
+            "stop": rate_limited,
         }
-        if session_rotation is not None:
-            response["session_rotation"] = session_rotation
-        return response
 
     @app.get("/playground")
     async def playground():
