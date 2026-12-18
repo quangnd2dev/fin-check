@@ -250,7 +250,11 @@ function renderAccounts() {
     const httpCell = document.createElement('td');
     httpCell.textContent = '—';
     account.httpCell = httpCell;
-    row.append(numberCell, usernameCell, passwordCell, providerCell, balanceCell, statusCell, httpCell);
+    const errorCell = document.createElement('td');
+    errorCell.className = 'error-message-cell';
+    errorCell.textContent = '—';
+    account.errorCell = errorCell;
+    row.append(numberCell, usernameCell, passwordCell, providerCell, balanceCell, statusCell, httpCell, errorCell);
     account.row = row;
     fragment.append(row);
   });
@@ -285,6 +289,7 @@ async function checkRound(round, runId, proxyList, rotationIndex) {
       account.status = item.status;
       account.httpCell.textContent = item.http_status == null ? '—' : String(item.http_status);
       account.balanceCell.textContent = item.balance ?? '—';
+      account.errorCell.textContent = item.error_message || '—';
     });
     accepted = true;
   } catch (error) {
@@ -293,6 +298,7 @@ async function checkRound(round, runId, proxyList, rotationIndex) {
       for (const account of round) {
         account.status = 'error';
         account.httpCell.textContent = '—';
+        account.errorCell.textContent = errorMessage || '—';
       }
     }
   } finally {
@@ -407,11 +413,8 @@ async function importList() {
     statusCell: null,
     balanceCell: null,
     httpCell: null,
+    errorCell: null,
   }));
-  input.value = '';
-  fileInput.value = '';
-  selectedFile = null;
-  fileName.textContent = '';
   renderAccounts();
   inputFeedback.textContent = accounts.length
     ? `Loaded ${accounts.length} test accounts${parsed.skipped ? ` · skipped ${parsed.skipped} invalid rows` : ''}.`

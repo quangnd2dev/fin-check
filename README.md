@@ -38,17 +38,18 @@ The agent binds only to `127.0.0.1`. Set `PORT` in `.env` if the default is occu
 
 ## Proxy Manager
 
-Create, edit, enable/disable, test, and delete HTTP, HTTPS, and SOCKS5 proxies. Health checks send a HEAD request to `/` on the hostname saved on the Provider config page (`/`); redirects are not followed. Any upstream HTTP response except proxy-authentication failure (407) indicates connectivity. Latency above 2 seconds is `degraded`; connection errors, timeouts, and 407 are `unavailable`.
+Create, edit, enable/disable, test, and delete HTTP, HTTPS, and SOCKS5 proxies. Health checks send a HEAD request to `/` on the hostname saved in the provider configuration section at the top of the bulk-login page; redirects are not followed. Any upstream HTTP response except proxy-authentication failure (407) indicates connectivity. Latency above 2 seconds is `degraded`; connection errors, timeouts, and 407 are `unavailable`.
 
 Proxy credentials are accepted through a native same-origin form. Frontend JavaScript does not read or echo credential fields. The local agent stores managed credentials only in a supported OS credential store and fails closed if one is unavailable; SQLite keeps only a credential reference. The proxy list and health history never return credentials.
 
 One-off requests can use a managed proxy or direct connection; session requests use their immutable session route. A disabled managed proxy cannot execute requests or health checks. SOCKS5 support is provided by HTTPX's SOCKS extra.
 
 ## Bulk login
+The default page (`/`) is the bulk-login page, with provider configuration at the top; the former standalone provider page is removed.
 
 Bulk login checks up to 50 explicitly supplied test accounts against the configured provider's fixed HTTPS `/user/login.aspx` endpoint. The configured hostname must contain a `staging`, `stage`, `test`, `qa`, or `sandbox` label. Paste `username|password|provider` rows or upload CSV; the selected provider is used when a row omits its provider. Enter one proxy per line in the optional proxy list: a full HTTP, HTTPS, or SOCKS5 URL, `hostname:port` (HTTP without authentication), or `hostname:port:username:password` (HTTP); blank lines are ignored and an empty list uses a direct connection. The backend sends each group of up to three accounts through one proxy URL, then advances to the next line. HTTP 429 stops later rounds without rotating or retrying. Each login remains a separate POST, and no proxy session or managed proxy configuration is required.
 
-Account passwords remain in page memory and are displayed in the result table until results are cleared or the page closes; the account input is cleared after parsing. Proxy URLs remain in the textarea until cleared or the page closes. Neither is persisted in browser storage or SQLite; proxy URLs and credentials are not written to request history. Passwords and raw provider responses are omitted from CSV exports; SQLite records request metadata only.
+Account passwords remain in page memory and are displayed in the result table until results are cleared or the page closes; the account input remains populated after runs. Failed response data appears in the results table but is omitted from exports and SQLite. Proxy URLs remain in the textarea until cleared or the page closes. Neither is persisted in browser storage or SQLite; proxy URLs and credentials are not written to request history. Passwords and raw provider responses are omitted from CSV exports; SQLite records request metadata only.
 
 ## Sessions
 

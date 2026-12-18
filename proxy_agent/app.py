@@ -52,6 +52,7 @@ DEGRADED_LATENCY_MS = 2000
 MAX_RETRY_DELAY_SECONDS = 30
 MAX_BULK_PROXY_LINES = 20
 MAX_BULK_PROXY_LIST_LENGTH = 8192
+MAX_BULK_ERROR_MESSAGE_LENGTH = 4096
 BULK_LOGIN_TEST_HOST_PATTERN = re.compile(r"(?:^|[.-])(?:staging|stage|test|qa|sandbox)(?:[.-]|$)")
 
 
@@ -165,6 +166,33 @@ def _parse_bulk_proxy_list(value):
                 detail="Invalid proxy entry. Use a full HTTP, HTTPS, or SOCKS5 URL, hostname:port, or hostname:port:username:password.",
             ) from error
     return proxy_urls
+
+
+def _bulk_login_error_message(result, proxy_url, response_payload):
+    error = result.get("error")
+    if error:
+        source = "Proxy" if proxy_url else "Target"
+        return f"{source} request failed: {error}"
+
+    status_code = result.get("status_code")
+    source = "Proxy" if proxy_url and status_code == 407 else "Target"
+    if result.get("body_encoding") == "base64":
+        response_data = f"[base64-encoded response body]\n{result.get('body') or ''}"
+    elif response_payload is not None:
+        response_data = json.dumps(response_payload, ensure_ascii=False, indent=2)
+    else:
+        response_data = result.get("body") or ""
+
+    if response_data:
+        truncated = len(response_data) > MAX_BULK_ERROR_MESSAGE_LENGTH
+        response_data = response_data[:MAX_BULK_ERROR_MESSAGE_LENGTH]
+        if truncated:
+            response_data += "\n...[truncated]"
+        status = f" (HTTP {status_code})" if status_code is not None else ""
+        return f"{source} response{status}:\n{response_data}"
+    if status_code is not None:
+        return f"{source} response: HTTP {status_code}"
+    return f"{source} request failed."
 
 
 def _validated_proxy_config(data):
@@ -425,13 +453,15 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
     @app.get("/")
     @app.get("/index.html")
-    async def index(saved: str = ""):
+    @app.get("/bulk-login")
+    async def bulk_login_page(saved: str = ""):
         configured = {item["provider"]: item for item in store.list_providers()}
-        data, items = {}, []
+        provider_data, provider_items = {}, []
         for name, defaults in PROVIDERS.items():
             saved_config = configured.get(name) or {}
-            data[name] = {"hostname": saved_config.get("hostname", ""), **{
-                field: saved_config.get(field) or defaults.get(field, "") for field in PROVIDER_FIELDS
+            provider_data[name] = {"hostname": saved_config.get("hostname", ""), **{
+                field: saved_config.get(field) or defaults.get(field, "")
+                for field in PROVIDER_FIELDS
             }}
             esc = lambda value: html.escape(str(value), quote=True)
             if saved_config:
@@ -439,28 +469,41 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                     f"<dt>{label}</dt><dd>{esc(value)}</dd>"
                     for label, value in (
                         ("Hostname", saved_config["hostname"]),
-                        *((field, data[name][field]) for field in PROVIDER_FIELDS),
+                        *((field, provider_data[name][field]) for field in PROVIDER_FIELDS),
                         ("Updated", saved_config["updated_at"]),
                     )
                 )
-                items.append(
+                provider_items.append(
                     f'<details class="provider-item"><summary><strong>{esc(name)}</strong>'
                     f'<span class="count-badge">{esc(saved_config["hostname"])}</span></summary>'
                     f'<dl>{rows}</dl><button class="button button-quiet" type="button" data-open="{esc(name)}">Edit</button></details>'
                 )
             else:
-                items.append(
+                provider_items.append(
                     f'<div class="provider-item"><div class="provider-row"><strong>{esc(name)}</strong>'
                     f'<span class="count-badge">Not configured</span>'
                     f'<button class="button button-quiet" type="button" data-open="{esc(name)}">Configure</button></div></div>'
                 )
-        source = (STATIC_ROOT / "index.html").read_text(encoding="utf-8")
+
+        configured_names = [name for name in PROVIDERS if name in configured]
+        provider_options = "".join(
+            f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>'
+            for name in configured_names
+        )
+        if not provider_options:
+            provider_options = '<option value="" disabled selected>No configured providers</option>'
+        config_provider_options = "".join(
+            f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>'
+            for name in PROVIDERS
+        )
+        source = (STATIC_ROOT / "bulk-login.html").read_text(encoding="utf-8")
         replacements = {
             "__LOCAL_AUTH_TOKEN__": LOCAL_AUTH_TOKEN,
-            "__FLASH__": "Saved." if saved == "1" else "",
-            "__ITEMS__": "".join(items),
-            "__OPTIONS__": "".join(f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>' for name in PROVIDERS),
-            "__DATA__": json.dumps(data).replace("<", "\\u003c"),
+            "__PROVIDER_OPTIONS__": provider_options,
+            "__PROVIDER_CONFIG_OPTIONS__": config_provider_options,
+            "__PROVIDER_CONFIG_ITEMS__": "".join(provider_items),
+            "__PROVIDER_CONFIG_DATA__": json.dumps(provider_data).replace("<", "\\u003c"),
+            "__PROVIDER_FLASH__": "Saved." if saved == "1" else "",
         }
         for key, value in replacements.items():
             source = source.replace(key, value)
@@ -661,6 +704,9 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 "status": "success" if is_success else ("error" if status_code is None or result.get("error") else "failure"),
                 "http_status": status_code,
                 "balance": balance,
+                "error_message": None if is_success else _bulk_login_error_message(
+                    result, proxy_url, response_payload,
+                ),
             })
             rate_limited = rate_limited or status_code == 429
 
@@ -682,23 +728,6 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         )
         source = source.replace("__PROVIDER_OPTIONS__", options)
         source = source.replace("__LOCAL_AUTH_TOKEN__", LOCAL_AUTH_TOKEN)
-        return HTMLResponse(source, headers={"Cache-Control": "no-store"})
-
-    @app.get("/bulk-login")
-    async def bulk_login_page():
-        configured = [
-            item["provider"] for item in store.list_providers()
-            if item["provider"] in PROVIDERS
-        ]
-        options = "".join(
-            f'<option value="{html.escape(name, quote=True)}">{html.escape(name)}</option>'
-            for name in configured
-        )
-        if not options:
-            options = '<option value="" disabled selected>No configured providers</option>'
-        source = (STATIC_ROOT / "bulk-login.html").read_text(encoding="utf-8")
-        source = source.replace("__LOCAL_AUTH_TOKEN__", LOCAL_AUTH_TOKEN)
-        source = source.replace("__PROVIDER_OPTIONS__", options)
         return HTMLResponse(source, headers={"Cache-Control": "no-store"})
 
     @app.get("/bulk-login.js")

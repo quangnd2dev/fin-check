@@ -150,6 +150,9 @@ td { min-height: 44px; padding: 11px 12px; border-top: 1px solid #edf0f3; color:
 .provider-grid label:nth-child(1), .provider-grid label:nth-child(2) { grid-column: 1 / -1; }
 @media (max-width: 640px) { .provider-grid { grid-template-columns: 1fr; } }
 .provider-list { display: grid; gap: 10px; padding-bottom: 40px; }
+.provider-config-card { margin-top: 24px; }
+.provider-config-card .provider-list { padding: 14px 0 0; }
+.provider-config-feedback { min-height: 17px; margin: 10px 0 0; color: var(--success); font-size: 12px; }
 .provider-item { padding: 14px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); }
 .provider-item summary, .provider-row { display: flex; align-items: center; gap: 12px; cursor: pointer; }
 .provider-row { cursor: default; }
@@ -168,6 +171,7 @@ td { min-height: 44px; padding: 11px 12px; border-top: 1px solid #edf0f3; color:
 .bulk-login-textarea.proxy-list-textarea { min-height: 86px; margin-top: 0; }
 .bulk-proxy-help { display: block; margin-top: 8px; }
 .password-cell { min-width: 168px; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.error-message-cell { min-width: 240px; max-width: 420px; white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; color: var(--muted); font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .bulk-login-textarea { display: block; width: 100%; min-height: 142px; resize: vertical; padding: 14px 15px; border: 1px solid #dfe4eb; border-radius: 8px; outline: none; background: #fcfcfd; color: var(--ink); font: 12px/1.8 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .bulk-login-textarea::placeholder { color: #a1a9b3; }
 .bulk-login-textarea:focus { border-color: #8aa9ed; box-shadow: 0 0 0 3px rgb(49 95 206 / 10%); }

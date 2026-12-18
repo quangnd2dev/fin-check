@@ -356,9 +356,11 @@ class ProviderConfigTests(unittest.TestCase):
                 "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"}
         return {**data, **overrides}
 
-    def test_default_page_is_provider_list_and_playground_moved(self):
+    def test_default_page_is_bulk_login_with_provider_config_and_playground(self):
         page = self.client.get("/").text
+        self.assertIn("Bulk login", page)
         self.assertIn("Add provider", page)
+        self.assertLess(page.index('id="provider-config-heading"'), page.index('id="page-title"'))
         self.assertIn('"app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"', page)
         self.assertIn("Request playground", self.client.get("/playground").text)
 
@@ -435,13 +437,16 @@ class ProviderConfigTests(unittest.TestCase):
             }, headers=self.headers)
 
         self.assertIn('<option value="rikvip">rikvip</option>', page)
-        self.assertNotIn("private-fg", page)
+        self.assertIn("private-fg", page)
         self.assertIn('id="proxyListInput"', page)
         self.assertNotIn("bulkSessionSelect", page)
-        self.assertNotIn("private-sign", page)
+        self.assertIn("private-sign", page)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
-            "items": [{"status": "success", "http_status": 200, "balance": "19.50"}],
+            "items": [{
+                "status": "success", "http_status": 200, "balance": "19.50",
+                "error_message": None,
+            }],
             "next_rotation_index": 0,
             "stop": False,
         })
@@ -481,6 +486,7 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["items"], [{
             "status": "failure", "http_status": 200, "balance": None,
+            "error_message": 'Target response (HTTP 200):\n{\n  "status": "NO",\n  "code": 401\n}',
         }])
 
     def test_bulk_login_rotates_proxy_list_per_round_and_keeps_secrets_out_of_history(self):
@@ -547,6 +553,53 @@ class ProviderConfigTests(unittest.TestCase):
         history = repr(rows)
         for secret in ("private-user", "private-pass", "proxy-one.example", "test-password"):
             self.assertNotIn(secret, history)
+
+    def test_bulk_login_diagnostics_label_proxy_errors_and_dump_target_data(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="private-fg", sign="private-sign",
+        )
+        self.executor.results = [
+            {
+                "status_code": None, "latency_ms": 2.0, "headers": {},
+                "body": "", "body_encoding": "utf-8", "error": "ProxyError",
+            },
+            {
+                "status_code": 502, "latency_ms": 3.0, "headers": {},
+                "body": '{"message":"bad gateway"}', "body_encoding": "utf-8",
+                "error": None,
+            },
+        ]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            proxy_response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user-proxy", "password": "test-password",
+                }],
+                "proxy_list": "proxy.example:8080",
+            }, headers=self.headers)
+            target_response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user-target", "password": "test-password",
+                }],
+            }, headers=self.headers)
+        self.assertEqual(
+            proxy_response.json()["items"][0]["error_message"],
+            "Proxy request failed: ProxyError",
+        )
+        self.assertEqual(
+            target_response.json()["items"][0]["error_message"],
+            'Target response (HTTP 502):\n{\n  "message": "bad gateway"\n}',
+        )
+        with closing(sqlite3.connect(self.store.path)) as db:
+            history = repr(db.execute("SELECT * FROM request_history").fetchall())
+        self.assertNotIn("bad gateway", history)
 
     def test_bulk_login_empty_proxy_list_uses_direct_connection(self):
         self.store.save_provider(
