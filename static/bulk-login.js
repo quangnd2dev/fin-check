@@ -18,8 +18,8 @@ const emptyState = document.querySelector('#emptyState');
 const emptyTitle = document.querySelector('#emptyTitle');
 const emptyDescription = document.querySelector('#emptyDescription');
 
-const MAX_ACCOUNTS = 50;
-const MAX_CONCURRENCY = 3;
+const MAX_ACCOUNTS = Number(document.querySelector('meta[name="bulk-login-max-accounts"]').content);
+const MAX_CONCURRENCY = Number(document.querySelector('meta[name="bulk-login-max-concurrency"]').content);
 const MAX_CREDENTIAL_LENGTH = 256;
 const configuredProviders = [...providerSelect.options]
   .filter((option) => option.value && !option.disabled)

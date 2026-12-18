@@ -18,9 +18,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .config import (
     DB_PATH,
+    DEGRADED_LATENCY_MS,
+    HEALTH_CHECK_TIMEOUT,
     LOCAL_AUTH_TOKEN,
     MAX_API_REQUEST_BYTES,
+    MAX_BULK_ERROR_MESSAGE_LENGTH,
+    MAX_BULK_LOGIN_ACCOUNTS,
+    MAX_BULK_PROXY_LINES,
+    MAX_BULK_PROXY_LIST_LENGTH,
     MAX_CONCURRENCY,
+    MAX_RETRY_DELAY_SECONDS,
     PORT,
     ROOT,
     VERSION,
@@ -47,12 +54,6 @@ PROVIDERS = {
     "rikvip": {"app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"},
 }
 PROXY_EDIT_FORM_PATH = re.compile(r"^/api/proxies/[^/]+/edit$")
-HEALTH_CHECK_TIMEOUT = 10
-DEGRADED_LATENCY_MS = 2000
-MAX_RETRY_DELAY_SECONDS = 30
-MAX_BULK_PROXY_LINES = 20
-MAX_BULK_PROXY_LIST_LENGTH = 8192
-MAX_BULK_ERROR_MESSAGE_LENGTH = 4096
 BULK_LOGIN_TEST_HOST_PATTERN = re.compile(r"(?:^|[.-])(?:staging|stage|test|qa|sandbox)(?:[.-]|$)")
 
 
@@ -499,6 +500,8 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         source = (STATIC_ROOT / "bulk-login.html").read_text(encoding="utf-8")
         replacements = {
             "__LOCAL_AUTH_TOKEN__": LOCAL_AUTH_TOKEN,
+            "__MAX_BULK_LOGIN_ACCOUNTS__": str(MAX_BULK_LOGIN_ACCOUNTS),
+            "__MAX_CONCURRENCY__": str(MAX_CONCURRENCY),
             "__PROVIDER_OPTIONS__": provider_options,
             "__PROVIDER_CONFIG_OPTIONS__": config_provider_options,
             "__PROVIDER_CONFIG_ITEMS__": "".join(provider_items),
