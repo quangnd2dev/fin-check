@@ -453,6 +453,7 @@ class ProviderConfigTests(unittest.TestCase):
             }],
             "next_rotation_index": 0,
             "stop": False,
+            "stop_reason": None,
         })
         request_payload, target, proxy_url = self.executor.calls[0]
         self.assertEqual(request_payload.url, "https://staging.provider.example.com/user/login.aspx")
@@ -679,20 +680,94 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(self.executor.calls[0][2], "http://proxy-no-auth.example:8080")
         self.assertEqual(response.json()["next_rotation_index"], 0)
 
+    def test_bulk_login_retries_429_after_retry_after_on_same_proxy(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+        )
+        limited = {
+            "status_code": 429, "latency_ms": 15,
+            "headers": {"retry-after": "2"}, "body": "rate limited",
+            "body_encoding": "utf-8", "error": None,
+        }
+        success = {
+            "status_code": 200, "latency_ms": 12.5, "headers": {},
+            "body": '{"status":"OK","code":200,"data":[{"main_balance":"19.50"}]}',
+            "body_encoding": "utf-8", "error": None,
+        }
+        self.executor.results = [dict(limited), dict(success), dict(success)]
+        delays = []
+
+        async def record_sleep(delay):
+            delays.append(delay)
+
+        self.app.state.retry_sleeper = record_sleep
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+            }, headers=self.headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["stop"])
+        self.assertIsNone(response.json()["stop_reason"])
+        self.assertEqual(response.json()["next_rotation_index"], 0)
+        self.assertEqual(delays, [2])
+        second = self.client.post("/api/bulk-login", json={
+            "accounts": [{
+                "provider": "rikvip", "username": "qa-user-next", "password": "test-password",
+            }],
+            "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+            "rotation_index": response.json()["next_rotation_index"],
+        }, headers=self.headers)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(
+            [call[2] for call in self.executor.calls],
+            [
+                "http://proxy-one.example:8080",
+                "http://proxy-one.example:8080",
+                "http://proxy-one.example:8080",
+            ],
+        )
+        self.assertNotEqual(
+            self.executor.calls[0][0].body["sign"],
+            self.executor.calls[1][0].body["sign"],
+        )
+        with closing(sqlite3.connect(self.store.path)) as db:
+            history = db.execute(
+                "SELECT retry_count, retry_after_seconds FROM request_history ORDER BY rowid LIMIT 1"
+            ).fetchone()
+            events = db.execute(
+                "SELECT attempt_number, status_code, retry_after_seconds FROM rate_limit_events"
+            ).fetchall()
+        self.assertEqual(tuple(history), (1, 2))
+        self.assertEqual([tuple(event) for event in events], [(1, 429, 2)])
+
     def test_bulk_login_429_stops_round_without_advancing_proxy(self):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
         )
         limited = {
-            "status_code": 429,
-            "latency_ms": 15,
-            "headers": {"retry-after": "10"},
-            "body": "rate limited",
-            "body_encoding": "utf-8",
-            "error": None,
+            "status_code": 429, "latency_ms": 15,
+            "headers": {"retry-after": "10"}, "body": "rate limited",
+            "body_encoding": "utf-8", "error": None,
         }
-        self.executor.results = [dict(limited), dict(limited)]
+        self.executor.results = [dict(limited) for _ in range(4)]
+        delays = []
+
+        async def record_sleep(delay):
+            delays.append(delay)
+
+        self.app.state.retry_sleeper = record_sleep
         hostname = canonical_hostname("staging.provider.example.com")
         with patch(
             "proxy_agent.app.validate_request_url",
@@ -710,12 +785,182 @@ class ProviderConfigTests(unittest.TestCase):
             }, headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["stop"])
+        self.assertEqual(response.json()["stop_reason"], "rate_limited")
         self.assertEqual(response.json()["next_rotation_index"], 1)
-        self.assertEqual(len(self.executor.calls), 2)
+        self.assertEqual(len(self.executor.calls), 4)
         self.assertEqual(
             {call[2] for call in self.executor.calls},
             {"http://proxy-two.example:8080"},
         )
+        self.assertEqual(sorted(delays), [10, 10])
+
+    def test_bulk_login_stops_when_retry_after_exceeds_cap(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+        )
+        self.executor.results = [{
+            "status_code": 429, "latency_ms": 15,
+            "headers": {"retry-after": "31"}, "body": "rate limited",
+            "body_encoding": "utf-8", "error": None,
+        }]
+        delays = []
+
+        async def record_sleep(delay):
+            delays.append(delay)
+
+        self.app.state.retry_sleeper = record_sleep
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+            }, headers=self.headers)
+
+        self.assertTrue(response.json()["stop"])
+        self.assertEqual(response.json()["stop_reason"], "rate_limited")
+        self.assertEqual(response.json()["next_rotation_index"], 0)
+        self.assertEqual(delays, [])
+        self.assertEqual([call[2] for call in self.executor.calls], [
+            "http://proxy-one.example:8080",
+        ])
+
+    def test_bulk_login_falls_back_on_proxy_failures(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+        )
+        proxy_error = {
+            "status_code": None, "latency_ms": 2.0, "headers": {},
+            "body": "", "body_encoding": "utf-8", "error": "ProxyError",
+        }
+        proxy_auth_error = {
+            "status_code": 407, "latency_ms": 3.0, "headers": {},
+            "body": "", "body_encoding": "utf-8", "error": None,
+        }
+        success = {
+            "status_code": 200, "latency_ms": 12.5, "headers": {},
+            "body": '{"status":"OK","code":200,"data":[{"main_balance":"19.50"}]}',
+            "body_encoding": "utf-8", "error": None,
+        }
+        self.executor.results = [proxy_error, proxy_auth_error, success]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": (
+                    "http://proxy-one.example:8080\n"
+                    "http://proxy-two.example:8080\n"
+                    "http://proxy-three.example:8080"
+                ),
+            }, headers=self.headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["stop"])
+        self.assertIsNone(response.json()["stop_reason"])
+        self.assertEqual(response.json()["next_rotation_index"], 0)
+        self.assertEqual(response.json()["items"][0]["status"], "success")
+        self.assertEqual(
+            [call[2] for call in self.executor.calls],
+            [
+                "http://proxy-one.example:8080",
+                "http://proxy-two.example:8080",
+                "http://proxy-three.example:8080",
+            ],
+        )
+        self.assertNotEqual(
+            self.executor.calls[0][0].body["sign"],
+            self.executor.calls[1][0].body["sign"],
+        )
+
+    def test_bulk_login_stops_when_all_proxies_fail(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+        )
+        self.executor.results = [
+            {
+                "status_code": None, "latency_ms": 2.0, "headers": {},
+                "body": "", "body_encoding": "utf-8", "error": "ProxyError",
+            },
+            {
+                "status_code": None, "latency_ms": 3.0, "headers": {},
+                "body": "", "body_encoding": "utf-8", "error": "ConnectError",
+            },
+        ]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+            }, headers=self.headers)
+
+        self.assertTrue(response.json()["stop"])
+        self.assertEqual(response.json()["stop_reason"], "proxies_exhausted")
+        self.assertEqual(response.json()["next_rotation_index"], 0)
+        self.assertEqual(len(self.executor.calls), 2)
+        self.assertEqual(response.json()["items"][0]["status"], "error")
+        self.assertEqual(
+            response.json()["items"][0]["error_message"],
+            "Proxy request failed: ConnectError",
+        )
+
+    def test_bulk_login_does_not_fail_over_for_target_errors(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+        )
+        self.executor.results = [
+            {
+                "status_code": 502, "latency_ms": 4.0, "headers": {},
+                "body": '{"message":"upstream unavailable"}',
+                "body_encoding": "utf-8", "error": None,
+            },
+            {
+                "status_code": 200, "latency_ms": 12.5, "headers": {},
+                "body": '{"status":"OK","code":200,"data":[{"main_balance":"19.50"}]}',
+                "body_encoding": "utf-8", "error": None,
+            },
+        ]
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "http://proxy-one.example:8080\nhttp://proxy-two.example:8080",
+            }, headers=self.headers)
+
+        self.assertEqual(response.json()["items"][0]["http_status"], 502)
+        self.assertEqual(len(self.executor.calls), 1)
+        self.assertEqual(self.executor.calls[0][2], "http://proxy-one.example:8080")
+
 
     def test_bulk_login_rejects_invalid_proxy_list_without_echoing_credentials(self):
         response = self.client.post("/api/bulk-login", json={

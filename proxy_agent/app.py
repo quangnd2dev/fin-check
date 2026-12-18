@@ -198,6 +198,13 @@ def _bulk_login_error_message(result, proxy_url, response_payload):
     return f"{source} request failed."
 
 
+def _is_bulk_proxy_failure(result):
+    return (
+        result.get("error") in {"ProxyError", "ConnectError"}
+        or result.get("status_code") == 407
+    )
+
+
 def _validated_proxy_config(data):
     try:
         config = ProxyConfig.model_validate(data)
@@ -578,7 +585,6 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
 
         proxy_urls = _parse_bulk_proxy_list(payload.proxy_list)
         proxy_index = payload.rotation_index % len(proxy_urls) if proxy_urls else 0
-        proxy_url = proxy_urls[proxy_index] if proxy_urls else ""
         proxy_mode = "bulk_list" if proxy_urls else "direct"
 
         jobs = []
@@ -636,41 +642,182 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
         limiter = request.app.state.request_limiter
         if not await limiter.acquire(len(jobs)):
             raise HTTPException(status_code=429, detail="Request concurrency limit reached.")
+
+        results = [None] * len(jobs)
+        result_proxy_urls = [""] * len(jobs)
+        attempt_counts = [0] * len(jobs)
+        total_latencies = [0.0] * len(jobs)
+        rate_limit_events_by_job = [[] for _ in jobs]
+        request_ids = [uuid.uuid4().hex for _ in jobs]
+        stop_reason = None
+        rate_limited_proxy_index = None
+        last_proxy_index = proxy_index
+        proxy_attempt_limit = len(proxy_urls) or 1
+
+        def next_attempt_payload(payload):
+            if "sign" not in payload.body:
+                return payload
+            return payload.model_copy(update={
+                "body": {
+                    **payload.body,
+                    "sign": hashlib.md5(
+                        secrets.token_bytes(16), usedforsecurity=False,
+                    ).hexdigest(),
+                },
+            })
+
+        def rate_limit_event(job_index, result, attempt_number):
+            response_headers = result.get("headers") or {}
+            return {
+                "request_id": request_ids[job_index],
+                "attempt_number": attempt_number,
+                "target_host": jobs[job_index][1].hostname,
+                "status_code": 429,
+                "latency_ms": result["latency_ms"],
+                "retry_after_seconds": _retry_after_seconds(response_headers),
+                "rate_limit_scope": _rate_limit_scope(response_headers, 429),
+                "created_at": _now(),
+            }
+
+        async def execute_on_proxy(job_index, selected_proxy_index):
+            request_payload, target = jobs[job_index]
+            selected_proxy_url = (
+                proxy_urls[selected_proxy_index] if proxy_urls else ""
+            )
+            first_attempt_number = attempt_counts[job_index] + 1
+            payload_for_attempt = (
+                request_payload
+                if first_attempt_number == 1
+                else next_attempt_payload(request_payload)
+            )
+            result = await request.app.state.request_executor(
+                payload_for_attempt, target, proxy_url=selected_proxy_url,
+            )
+            attempt_results = [result]
+            events = []
+            saw_rate_limit = result.get("status_code") == 429
+            stop_for_rate_limit = False
+            if saw_rate_limit:
+                retry_after_seconds = _retry_after_seconds(result.get("headers") or {})
+                events.append(rate_limit_event(
+                    job_index, result, first_attempt_number,
+                ))
+                if (
+                    retry_after_seconds is None
+                    or retry_after_seconds > MAX_RETRY_DELAY_SECONDS
+                ):
+                    return result, attempt_results, events, True, True
+
+                await request.app.state.retry_sleeper(retry_after_seconds)
+                result = await request.app.state.request_executor(
+                    next_attempt_payload(request_payload),
+                    target,
+                    proxy_url=selected_proxy_url,
+                )
+                attempt_results.append(result)
+                if result.get("status_code") == 429:
+                    events.append(rate_limit_event(
+                        job_index, result, first_attempt_number + 1,
+                    ))
+                    stop_for_rate_limit = True
+            return (
+                result,
+                attempt_results,
+                events,
+                saw_rate_limit,
+                stop_for_rate_limit,
+            )
+
         try:
-            results = await asyncio.gather(*(
-                request.app.state.request_executor(request_payload, target, proxy_url=proxy_url)
-                for request_payload, target in jobs
-            ))
+            pending = list(range(len(jobs)))
+            for proxy_offset in range(proxy_attempt_limit):
+                current_proxy_index = (
+                    (proxy_index + proxy_offset) % len(proxy_urls)
+                    if proxy_urls else 0
+                )
+                last_proxy_index = current_proxy_index
+                current_proxy_url = (
+                    proxy_urls[current_proxy_index] if proxy_urls else ""
+                )
+                outcomes = await asyncio.gather(*(
+                    execute_on_proxy(job_index, current_proxy_index)
+                    for job_index in pending
+                ))
+
+                next_pending = []
+                rate_limited_this_round = False
+                proxies_exhausted_this_round = False
+                for job_index, outcome in zip(pending, outcomes):
+                    (
+                        result,
+                        attempt_results,
+                        events,
+                        saw_rate_limit,
+                        stop_for_rate_limit,
+                    ) = outcome
+                    results[job_index] = result
+                    result_proxy_urls[job_index] = current_proxy_url
+                    attempt_counts[job_index] += len(attempt_results)
+                    total_latencies[job_index] += sum(
+                        attempt["latency_ms"] for attempt in attempt_results
+                    )
+                    rate_limit_events_by_job[job_index].extend(events)
+                    if saw_rate_limit:
+                        rate_limited_proxy_index = current_proxy_index
+
+                    if stop_for_rate_limit or (
+                        proxy_urls
+                        and saw_rate_limit
+                        and _is_bulk_proxy_failure(result)
+                    ):
+                        rate_limited_this_round = True
+                        rate_limited_proxy_index = current_proxy_index
+                    elif proxy_urls and _is_bulk_proxy_failure(result):
+                        if proxy_offset + 1 < len(proxy_urls):
+                            next_pending.append(job_index)
+                        else:
+                            proxies_exhausted_this_round = True
+
+                if rate_limited_this_round:
+                    stop_reason = "rate_limited"
+                    break
+                if proxies_exhausted_this_round:
+                    stop_reason = "proxies_exhausted"
+                    break
+
+                pending = next_pending
+                if not pending:
+                    break
         finally:
             await limiter.release(len(jobs))
 
         items = []
-        rate_limited = False
-        for (request_payload, target), result in zip(jobs, results):
+        for job_index, ((request_payload, target), result) in enumerate(zip(jobs, results)):
             response_headers = result.get("headers") or {}
             status_code = result.get("status_code")
             retry_after_seconds = _retry_after_seconds(response_headers)
             rate_limit_scope = _rate_limit_scope(response_headers, status_code)
             created_at = _now()
-            request_id = uuid.uuid4().hex
-            rate_limit_events = []
-            if status_code in {403, 429}:
+            rate_limit_events = rate_limit_events_by_job[job_index]
+            if retry_after_seconds is None and rate_limit_events:
+                retry_after_seconds = rate_limit_events[-1]["retry_after_seconds"]
+            if status_code == 403:
                 rate_limit_events.append({
-                    "request_id": request_id,
-                    "attempt_number": 1,
+                    "request_id": request_ids[job_index],
+                    "attempt_number": attempt_counts[job_index],
                     "target_host": target.hostname,
-                    "status_code": status_code,
+                    "status_code": 403,
                     "latency_ms": result["latency_ms"],
                     "retry_after_seconds": retry_after_seconds,
-                    "rate_limit_scope": rate_limit_scope,
+                    "rate_limit_scope": None,
                     "created_at": created_at,
                 })
             request.app.state.history_store.record({
-                "request_id": request_id,
+                "request_id": request_ids[job_index],
                 "method": "POST",
                 "target_host": target.hostname,
                 "status_code": status_code,
-                "latency_ms": result["latency_ms"],
+                "latency_ms": total_latencies[job_index],
                 "error": result.get("error"),
                 "created_at": created_at,
                 "proxy_id": None,
@@ -678,7 +825,7 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 "session_id": None,
                 "retry_after_seconds": retry_after_seconds,
                 "rate_limit_scope": rate_limit_scope,
-                "retry_count": 0,
+                "retry_count": attempt_counts[job_index] - 1,
             }, rate_limit_events)
 
             response_payload = None
@@ -723,18 +870,21 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 "http_status": status_code,
                 "balance": balance,
                 "error_message": None if is_success else _bulk_login_error_message(
-                    result, proxy_url, response_payload,
+                    result, result_proxy_urls[job_index], response_payload,
                 ),
             })
-            rate_limited = rate_limited or status_code == 429
 
-        next_rotation_index = proxy_index
-        if proxy_urls and not rate_limited:
-            next_rotation_index = (proxy_index + 1) % len(proxy_urls)
+        if not proxy_urls:
+            next_rotation_index = 0
+        elif rate_limited_proxy_index is not None:
+            next_rotation_index = rate_limited_proxy_index
+        else:
+            next_rotation_index = (last_proxy_index + 1) % len(proxy_urls)
         return {
             "items": items,
             "next_rotation_index": next_rotation_index,
-            "stop": rate_limited,
+            "stop": stop_reason is not None,
+            "stop_reason": stop_reason,
         }
 
     @app.get("/playground")

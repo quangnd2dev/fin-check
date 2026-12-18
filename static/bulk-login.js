@@ -338,7 +338,9 @@ async function runChecks() {
 
     rotationIndex = outcome.result.next_rotation_index;
     if (outcome.result.stop) {
-      inputFeedback.textContent = 'HTTP 429 received in this round. Later rounds stopped; the proxy was not rotated or retried.';
+      inputFeedback.textContent = outcome.result.stop_reason === 'rate_limited'
+        ? 'HTTP 429 could not be recovered on the same proxy within the configured Retry-After cap. Later rounds stopped without proxy failover.'
+        : 'All configured proxies failed. Later rounds stopped.';
       stopChecks();
       return;
     }
