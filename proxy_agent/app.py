@@ -103,34 +103,58 @@ def _parse_bulk_proxy_list(value):
         try:
             if len(line) > 2048 or any(ord(char) <= 0x20 or ord(char) == 0x7F for char in line):
                 raise ValueError("Proxy URL contains invalid characters.")
-            parsed = urlsplit(line)
-            protocol = parsed.scheme.lower()
-            hostname = parsed.hostname
-            port = parsed.port
-            username = parsed.username
-            password = parsed.password
-            if (
-                protocol not in {"http", "https", "socks5"}
-                or not hostname
-                or port is None
-                or not 1 <= port <= 65535
-                or parsed.path not in {"", "/"}
-                or parsed.query
-                or parsed.fragment
-                or (username is None) != (password is None)
-            ):
-                raise ValueError("Proxy URL is invalid.")
+            if "://" in line:
+                parsed = urlsplit(line)
+                protocol = parsed.scheme.lower()
+                hostname = parsed.hostname
+                port = parsed.port
+                username = parsed.username
+                password = parsed.password
+                if (
+                    protocol not in {"http", "https", "socks5"}
+                    or not hostname
+                    or port is None
+                    or not 1 <= port <= 65535
+                    or parsed.path not in {"", "/"}
+                    or parsed.query
+                    or parsed.fragment
+                    or (username is None) != (password is None)
+                ):
+                    raise ValueError("Proxy URL is invalid.")
 
-            host = validate_proxy_host(hostname)
-            credentials = None
-            if username is not None:
-                decoded_credentials = (
-                    unquote(username, errors="strict"),
-                    unquote(password, errors="strict"),
-                )
-                if not all(decoded_credentials):
-                    raise ValueError("Proxy credentials are incomplete.")
-                credentials = decoded_credentials
+                host = validate_proxy_host(hostname)
+                credentials = None
+                if username is not None:
+                    decoded_credentials = (
+                        unquote(username, errors="strict"),
+                        unquote(password, errors="strict"),
+                    )
+                    if not all(decoded_credentials):
+                        raise ValueError("Proxy credentials are incomplete.")
+                    credentials = decoded_credentials
+            else:
+                parts = line.split(":", 3)
+                if len(parts) == 2:
+                    hostname, raw_port = parts
+                    credentials = None
+                elif len(parts) == 4:
+                    hostname, raw_port, username, password = parts
+                    if not username or not password:
+                        raise ValueError("Proxy credentials are incomplete.")
+                    credentials = (username, password)
+                else:
+                    raise ValueError("Proxy entry must have two or four fields.")
+                if (
+                    not hostname
+                    or not raw_port.isascii()
+                    or not raw_port.isdigit()
+                ):
+                    raise ValueError("Proxy entry is incomplete.")
+                protocol = "http"
+                port = int(raw_port)
+                if not 1 <= port <= 65535:
+                    raise ValueError("Proxy port is invalid.")
+                host = validate_proxy_host(hostname)
             proxy_urls.append(build_proxy_url(
                 {"protocol": protocol, "host": host, "port": port},
                 credentials,
@@ -138,7 +162,7 @@ def _parse_bulk_proxy_list(value):
         except (UnicodeError, ValueError) as error:
             raise HTTPException(
                 status_code=400,
-                detail="Invalid proxy entry. Use one full HTTP, HTTPS, or SOCKS5 proxy URL per line.",
+                detail="Invalid proxy entry. Use a full HTTP, HTTPS, or SOCKS5 URL, hostname:port, or hostname:port:username:password.",
             ) from error
     return proxy_urls
 

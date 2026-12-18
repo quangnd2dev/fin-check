@@ -511,7 +511,7 @@ class ProviderConfigTests(unittest.TestCase):
                     {"provider": "rikvip", "username": "qa-user-2", "password": "test-password"},
                 ],
                 "proxy_list": (
-                    "http://private-user:private-pass@proxy-one.example:8080\n"
+                    "proxy-one.example:8080:private-user:private-pass:with-colon\n"
                     "socks5://proxy-two.example:1080"
                 ),
                 "rotation_index": 0,
@@ -526,7 +526,7 @@ class ProviderConfigTests(unittest.TestCase):
                     "provider": "rikvip", "username": "qa-user-3", "password": "test-password",
                 }],
                 "proxy_list": (
-                    "http://private-user:private-pass@proxy-one.example:8080\n"
+                    "proxy-one.example:8080:private-user:private-pass:with-colon\n"
                     "socks5://proxy-two.example:1080"
                 ),
                 "rotation_index": first.json()["next_rotation_index"],
@@ -537,8 +537,8 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(
             [call[2] for call in self.executor.calls],
             [
-                "http://private-user:private-pass@proxy-one.example:8080",
-                "http://private-user:private-pass@proxy-one.example:8080",
+                "http://private-user:private-pass%3Awith-colon@proxy-one.example:8080",
+                "http://private-user:private-pass%3Awith-colon@proxy-one.example:8080",
                 "socks5://proxy-two.example:1080",
             ],
         )
@@ -571,6 +571,29 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(response.json()["next_rotation_index"], 0)
         self.assertFalse(response.json()["stop"])
         self.assertEqual(self.executor.calls[0][2], "")
+
+    def test_bulk_login_accepts_host_port_without_credentials_as_http(self):
+        self.store.save_provider(
+            "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
+            app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
+            fg="private-fg", sign="private-sign",
+        )
+        hostname = canonical_hostname("staging.provider.example.com")
+        with patch(
+            "proxy_agent.app.validate_request_url",
+            side_effect=lambda url: ValidatedTarget(
+                url=url, hostname=hostname, scheme="https", port=443,
+            ),
+        ):
+            response = self.client.post("/api/bulk-login", json={
+                "accounts": [{
+                    "provider": "rikvip", "username": "qa-user", "password": "test-password",
+                }],
+                "proxy_list": "proxy-no-auth.example:8080",
+            }, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.executor.calls[0][2], "http://proxy-no-auth.example:8080")
+        self.assertEqual(response.json()["next_rotation_index"], 0)
 
     def test_bulk_login_429_stops_round_without_advancing_proxy(self):
         self.store.save_provider(

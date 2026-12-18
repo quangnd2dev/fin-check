@@ -49,8 +49,8 @@
           </label>
         </div>
         <label class="input-label" for="proxyListInput">Proxy list (optional)</label>
-        <textarea id="proxyListInput" class="bulk-login-textarea proxy-list-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="http://user:password@proxy.example:8080&#10;socks5://proxy-2.example:1080"></textarea>
-        <p class="helper-copy bulk-proxy-help">One full HTTP, HTTPS, or SOCKS5 proxy URL per line. Up to three logins share a proxy per round; leave empty to connect directly.</p>
+        <textarea id="proxyListInput" class="bulk-login-textarea proxy-list-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="http://user:password@proxy.example:8080&#10;proxy-no-auth.example:8080&#10;proxy-2.example:8080:username:password"></textarea>
+        <p class="helper-copy bulk-proxy-help">One proxy per line. Use a full HTTP, HTTPS, or SOCKS5 URL, hostname:port (HTTP, no authentication), or hostname:port:username:password (HTTP). Up to three logins share one proxy per round; leave empty to connect directly.</p>
         <label class="input-label" for="accountInput">Paste accounts</label>
         <textarea id="accountInput" class="bulk-login-textarea" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="qa-user-1|test-password-1|rikvip&#10;qa-user-2|test-password-2&#10;&#10;One account per line. If the provider is omitted, the default provider is used."></textarea>
         <div class="input-footer">
