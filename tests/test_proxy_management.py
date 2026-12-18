@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import socket
 import sqlite3
@@ -352,7 +353,7 @@ class ProviderConfigTests(unittest.TestCase):
     tearDown = ProxyManagementTests.tearDown
 
     def _form(self, **overrides):
-        data = {"auth_token": self.token, "provider": "rikvip", "hostname": "Api.Example.com", "fg": "fg-secret", "sign": "sign-secret",
+        data = {"auth_token": self.token, "provider": "rikvip", "hostname": "Api.Example.com",
                 "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"}
         return {**data, **overrides}
 
@@ -364,7 +365,7 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertIn('"app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3"', page)
         self.assertIn("Request playground", self.client.get("/playground").text)
 
-    def test_save_provider_stores_and_shows_fg_sign(self):
+    def test_save_provider_stores_only_static_fields(self):
         origin = {"Origin": f"http://127.0.0.1:{PORT}"}
         saved = self.client.post("/api/providers", data=self._form(), headers=origin, follow_redirects=False)
         self.assertEqual(saved.status_code, 303)
@@ -372,13 +373,16 @@ class ProviderConfigTests(unittest.TestCase):
         page = self.client.get("/").text
         self.assertIn("<details", page)
         self.assertIn("<dd>api.example.com</dd>", page)
-        self.assertEqual(self.store.get_provider("rikvip")["aff_id"], "RIKVIP")
-        self.assertIn("<dd>fg-secret</dd>", page)
-        self.assertIn("<dd>sign-secret</dd>", page)
+        config = self.store.get_provider("rikvip")
+        self.assertEqual(config["aff_id"], "RIKVIP")
+        self.assertNotIn("fg", config)
+        self.assertNotIn("sign", config)
+        self.assertNotIn('name="fg"', page)
+        self.assertNotIn('name="sign"', page)
 
     def test_save_provider_rejects_bad_input(self):
         origin = {"Origin": f"http://127.0.0.1:{PORT}"}
-        for bad in ({"provider": "other"}, {"hostname": "https://x.com/path"}, {"fg": ""}, {"version": " "}, {"auth_token": "nope"}):
+        for bad in ({"provider": "other"}, {"hostname": "https://x.com/path"}, {"version": " "}, {"auth_token": "nope"}):
             response = self.client.post("/api/providers", data=self._form(**bad), headers=origin)
             self.assertIn(response.status_code, {400, 401}, bad)
         self.assertEqual(self.vault.values, {})
@@ -399,11 +403,12 @@ class ProviderConfigTests(unittest.TestCase):
         origin = {"Origin": f"http://127.0.0.1:{PORT}"}
         with patch.dict("proxy_agent.app.PROVIDERS", {"other": {"app_id": "o.app", "aff_id": "OTHER", "version": "1.0"}}):
             self.assertIn("Not configured", self.client.get("/").text)
-            form = self._form(provider="other", hostname="other.example.com", fg="fg2", sign="sign2",
+            form = self._form(provider="other", hostname="other.example.com",
                               app_id="o.app", aff_id="OTHER", version="1.0")
             self.client.post("/api/providers", data=form, headers=origin)
             self.client.post("/api/providers", data=self._form(), headers=origin)
-        self.assertEqual({p["provider"]: p["fg"] for p in self.store.list_providers()}, {"other": "fg2", "rikvip": "fg-secret"})
+        self.assertEqual({p["provider"]: p["app_id"] for p in self.store.list_providers()},
+                         {"other": "o.app", "rikvip": "rik.vip"})
         self.assertEqual({p["provider"]: p["hostname"] for p in self.store.list_providers()},
                          {"other": "other.example.com", "rikvip": "api.example.com"})
         self.assertIn("other.example.com", self.client.get("/playground").text)
@@ -412,7 +417,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         self.executor.results = [{
             "status_code": 200,
@@ -437,10 +441,10 @@ class ProviderConfigTests(unittest.TestCase):
             }, headers=self.headers)
 
         self.assertIn('<option value="rikvip">rikvip</option>', page)
-        self.assertIn("private-fg", page)
+        self.assertNotIn('name="fg"', page)
+        self.assertNotIn('name="sign"', page)
         self.assertIn('id="proxyListInput"', page)
         self.assertNotIn("bulkSessionSelect", page)
-        self.assertIn("private-sign", page)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {
             "items": [{
@@ -454,24 +458,54 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertEqual(request_payload.url, "https://staging.provider.example.com/user/login.aspx")
         self.assertEqual(target.url, request_payload.url)
         self.assertEqual(proxy_url, "")
-        self.assertEqual(request_payload.body, {
-            "username": "qa-user", "password": "test-password",
-            "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3",
-            "fg": "private-fg", "sign": "private-sign",
-        })
+        body = request_payload.body
+        self.assertEqual(
+            {key: value for key, value in body.items() if key not in {"fg", "sign"}},
+            {
+                "username": "qa-user", "password": "test-password",
+                "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3",
+            },
+        )
+        self.assertEqual(
+            body["fg"],
+            hashlib.md5(b"qa-user", usedforsecurity=False).hexdigest(),
+        )
+        self.assertRegex(body["sign"], r"^[0-9a-f]{32}$")
         self.assertNotIn("test-password", response.text)
-        self.assertNotIn("private-fg", response.text)
+        self.assertNotIn(body["sign"], response.text)
+
+        repeat = self.client.post("/api/bulk-login", json={
+            "accounts": [{
+                "provider": "rikvip", "username": "qa-user", "password": "test-password",
+            }],
+        }, headers=self.headers)
+        self.assertEqual(repeat.status_code, 200)
+        self.assertNotEqual(body["sign"], self.executor.calls[-1][0].body["sign"])
         with closing(sqlite3.connect(self.store.path)) as db:
             row = db.execute("SELECT * FROM request_history").fetchone()
         self.assertEqual(len(row), 13)
         self.assertNotIn("qa-user", repr(row))
         self.assertNotIn("test-password", repr(row))
 
+    def test_legacy_provider_fields_are_cleared(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute("ALTER TABLE provider_configs ADD COLUMN fg TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE provider_configs ADD COLUMN sign TEXT NOT NULL DEFAULT ''")
+            db.execute(
+                "UPDATE provider_configs SET fg = ?, sign = ? WHERE provider = ?",
+                ("obsolete-fg", "obsolete-sign", "rikvip"),
+            )
+            db.commit()
+
+        self.store.initialize()
+        config = self.store.get_provider("rikvip")
+        self.assertEqual(config["fg"], "")
+        self.assertEqual(config["sign"], "")
+
     def test_bulk_login_marks_unrecognized_provider_response_as_failure(self):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         self.executor.results = [{
             "status_code": 200, "latency_ms": 1.0, "headers": {},
@@ -493,7 +527,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         success = {
             "status_code": 200,
@@ -558,7 +591,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         self.executor.results = [
             {
@@ -605,7 +637,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         hostname = canonical_hostname("staging.provider.example.com")
         with patch(
@@ -629,7 +660,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         hostname = canonical_hostname("staging.provider.example.com")
         with patch(
@@ -652,7 +682,6 @@ class ProviderConfigTests(unittest.TestCase):
         self.store.save_provider(
             "rikvip", "staging.provider.example.com", "2025-01-01T00:00:00+00:00",
             app_id="rik.vip", aff_id="RIKVIP", version="2.241.3",
-            fg="private-fg", sign="private-sign",
         )
         limited = {
             "status_code": 429,

@@ -1,10 +1,12 @@
 import asyncio
+import hashlib
 import hmac
 import html
 import json
 import math
 import random
 import re
+import secrets
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
@@ -599,16 +601,24 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
             except UnsafeDestination as error:
                 raise HTTPException(status_code=403, detail="Configured target is not permitted.") from error
 
+            request_body = {
+                "username": username,
+                "password": account.password,
+                **{field: provider_config[field] for field in PROVIDER_FIELDS},
+            }
+            if provider_name == "rikvip":
+                request_body["fg"] = hashlib.md5(
+                    username.encode("utf-8"), usedforsecurity=False,
+                ).hexdigest()
+                request_body["sign"] = hashlib.md5(
+                    secrets.token_bytes(16), usedforsecurity=False,
+                ).hexdigest()
             request_payload = RequestPayload(
                 url=login_url,
                 method="POST",
                 headers={"Accept": "application/json"},
                 body_type="json",
-                body={
-                    "username": username,
-                    "password": account.password,
-                    **{field: provider_config[field] for field in PROVIDER_FIELDS},
-                },
+                body=request_body,
                 timeout=30,
                 max_retries=0,
             )

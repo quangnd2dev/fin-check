@@ -47,6 +47,7 @@ One-off requests can use a managed proxy or direct connection; session requests 
 
 ## Bulk login
 The default page (`/`) is the bulk-login page, with provider configuration at the top; the former standalone provider page is removed.
+Rikvip provider configuration only stores `app_id`, `aff_id`, `version`, and hostname. Its bulk-login request body derives `fg` as the MD5 hex digest of the username and generates a fresh random MD5 hex `sign` for each request.
 
 Bulk login checks up to the configured account limit (50 by default) of explicitly supplied test accounts against the configured provider's fixed HTTPS `/user/login.aspx` endpoint. The configured hostname must contain a `staging`, `stage`, `test`, `qa`, or `sandbox` label. Paste `username|password|provider` rows or upload CSV; the selected provider is used when a row omits its provider. Enter one proxy per line in the optional proxy list: a full HTTP, HTTPS, or SOCKS5 URL, `hostname:port` (HTTP without authentication), or `hostname:port:username:password` (HTTP); blank lines are ignored and an empty list uses a direct connection. The backend sends each group of up to the configured concurrency limit (3 by default) through one proxy URL, then advances to the next line. HTTP 429 stops later rounds without rotating or retrying. Each login remains a separate POST, and no proxy session or managed proxy configuration is required.
 

@@ -55,12 +55,6 @@
             <label class="config-field">version
               <input name="version" type="text" maxlength="100" required spellcheck="false">
             </label>
-            <label class="config-field">fg
-              <input name="fg" type="text" maxlength="4096" required spellcheck="false">
-            </label>
-            <label class="config-field">sign
-              <input name="sign" type="text" maxlength="4096" required spellcheck="false">
-            </label>
           </div>
           <p class="dialog-actions">
             <button class="button button-quiet" type="button" data-close>Cancel</button>
@@ -184,7 +178,7 @@
       const form = dialog.querySelector('form');
       function fill() {
         const provider = data[form.provider.value];
-        for (const key of ['hostname', 'app_id', 'aff_id', 'version', 'fg', 'sign']) {
+        for (const key of ['hostname', 'app_id', 'aff_id', 'version']) {
           form[key].value = provider[key];
         }
       }

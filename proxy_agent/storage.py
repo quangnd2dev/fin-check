@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-PROVIDER_FIELDS = ("app_id", "aff_id", "version", "fg", "sign")
+PROVIDER_FIELDS = ("app_id", "aff_id", "version")
 
 
 class SQLiteStore:
@@ -130,6 +130,13 @@ class SQLiteStore:
             for column in PROVIDER_FIELDS:
                 if column not in columns:
                     connection.execute(f"ALTER TABLE provider_configs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            legacy_fields = {"fg", "sign"} & columns
+            if legacy_fields:
+                assignments = ", ".join(f"{column} = ''" for column in sorted(legacy_fields))
+                conditions = " OR ".join(f"{column} != ''" for column in sorted(legacy_fields))
+                connection.execute(
+                    f"UPDATE provider_configs SET {assignments} WHERE {conditions}"
+                )
             existing_sessions = connection.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sessions'"
             ).fetchone()
