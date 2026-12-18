@@ -464,6 +464,7 @@ class ProviderConfigTests(unittest.TestCase):
             {
                 "username": "qa-user", "password": "test-password",
                 "app_id": "rik.vip", "aff_id": "RIKVIP", "version": "2.241.3",
+                "browser": "chrome", "os": "Windows", "device": "Computer",
             },
         )
         self.assertEqual(

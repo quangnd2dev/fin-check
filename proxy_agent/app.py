@@ -607,6 +607,11 @@ def create_app(history_store=None, request_executor=None, credential_store=None)
                 **{field: provider_config[field] for field in PROVIDER_FIELDS},
             }
             if provider_name == "rikvip":
+                request_body.update({
+                    "browser": "chrome",
+                    "os": "Windows",
+                    "device": "Computer",
+                })
                 request_body["fg"] = hashlib.md5(
                     username.encode("utf-8"), usedforsecurity=False,
                 ).hexdigest()
